@@ -9,7 +9,7 @@ use egui::{
 };
 
 use crate::audio::{AudioEngine, EQ_FREQS};
-use crate::config::{self, Config, GlassPreset, GlassShape, TrackSort, UiConfig, EQ_BANDS};
+use crate::config::{self, Config, GlassPreset, GlassShape, PlayerLayout, TrackSort, UiConfig, EQ_BANDS};
 use crate::deps;
 use crate::download;
 use crate::glass::GlassSlot;
@@ -101,6 +101,83 @@ impl PanelKind {
         }
     }
 }
+
+/// An edge or corner of the window, for resizing a frameless window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WindowEdge {
+    North,
+    South,
+    East,
+    West,
+    NorthEast,
+    NorthWest,
+    SouthEast,
+    SouthWest,
+}
+
+/// Something the UI asks the window to do. The app draws its own title-bar
+/// controls (the window has no system frame); `main.rs` carries these out.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WindowRequest {
+    Minimize,
+    ToggleMaximize,
+    Close,
+    /// Start moving the window with the pointer (drag on the top bar).
+    Drag,
+    /// Start resizing from an edge or corner.
+    Resize(WindowEdge),
+}
+
+/// Repeat mode as the tray shows it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RepeatMode {
+    Off,
+    All,
+    One,
+}
+
+impl RepeatMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::All => "All",
+            Self::One => "One",
+        }
+    }
+}
+
+/// Snapshot of the playback state for the tray icon and mini player.
+#[derive(Clone, PartialEq, Debug)]
+pub struct NowPlaying {
+    /// Library index of the current song, if any (changes with the song).
+    pub index: Option<usize>,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub playing: bool,
+    pub shuffle: bool,
+    pub repeat: RepeatMode,
+    pub position: f32,
+    pub duration: f32,
+    pub volume: f32,
+}
+
+/// A playback command from the tray menu or the tray mini player.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum RemoteCommand {
+    TogglePlay,
+    Next,
+    Previous,
+    ToggleShuffle,
+    CycleRepeat,
+    /// Jump to this fraction of the song.
+    Seek(f32),
+    SetVolume(f32),
+}
+
+/// Space kept between the window edge, the dashboard and the panels. The
+/// corners are concentric: each outer radius is the inner one plus this gap.
+pub const FRAME_GAP: f32 = 10.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SettingsTab {
@@ -236,6 +313,14 @@ pub struct PlayerApp {
     search_query: String,
     search_active: bool,
     search_focus_request: bool,
+    /// True when the window has no system frame: the top bar then carries
+    /// the minimize / maximize / close controls, the drag area and the
+    /// resize edges. Set by `main.rs`.
+    pub custom_frame: bool,
+    /// Whether the window is maximized (square corners, no resize edges).
+    pub window_maximized: bool,
+    /// What the UI asked the window to do this frame; `main.rs` takes it.
+    pub window_request: Option<WindowRequest>,
     search_rect: Option<Rect>,
     search_popup_rect: Rect,
     settings_open: bool,
@@ -257,8 +342,6 @@ pub struct PlayerApp {
     sort_menu_ignore_click: bool,
     /// The component currently dragged in layout mode.
     layout_drag: Option<LayoutDrag>,
-    /// The component gliding to its snapped position after a layout drag.
-    layout_anim: Option<LayoutAnim>,
     /// Name being typed for a new layout preset.
     layout_preset_name: String,
     /// Snapshot of the UI config as last written to disk by the auto-save.
@@ -276,16 +359,6 @@ struct LayoutDrag {
     resizing: bool,
 }
 
-/// Smooth glide from a drag drop to the snapped grid position.
-struct LayoutAnim {
-    index: usize,
-    from: Vec2,
-    to: Vec2,
-    /// True when animating size instead of position.
-    resizing: bool,
-    start: Instant,
-}
-
 impl PlayerApp {
     pub fn new(
         egui_ctx: &egui::Context,
@@ -295,6 +368,7 @@ impl PlayerApp {
         initial_url: Option<String>,
         real_glass: bool,
     ) -> Self {
+        ui::install_icon_fonts(egui_ctx);
         let (mut saved, load_note) = config::load_reported();
         let configured = saved.is_some();
         let mut config = saved
@@ -402,6 +476,9 @@ impl PlayerApp {
             search_query: String::new(),
             search_active: false,
             search_focus_request: false,
+            custom_frame: false,
+            window_maximized: false,
+            window_request: None,
             search_rect: None,
             search_popup_rect: Rect::NOTHING,
             settings_open: false,
@@ -420,7 +497,6 @@ impl PlayerApp {
             sort_menu_rect: Rect::NOTHING,
             sort_menu_ignore_click: false,
             layout_drag: None,
-            layout_anim: None,
             layout_preset_name: String::new(),
             saved_ui,
             saved_at: Instant::now(),
@@ -451,6 +527,32 @@ impl PlayerApp {
             if let Err(err) = Self::ensure_folder_writable(&root) {
                 app.download_status = Some(err);
                 app.download_failed = true;
+            }
+        }
+
+        // BR1_OPEN_SETTINGS=<tab> starts with Settings open on that tab
+        // (appearance, glass, layout, library, downloads, about); used to
+        // check the settings screens.
+        if let Some(tab) = std::env::var_os("BR1_OPEN_SETTINGS") {
+            let tab = tab.to_string_lossy().to_ascii_lowercase();
+            // "layout-edit" starts in layout mode instead, to check the grid.
+            if tab == "layout-edit" {
+                app.layout_edit = true;
+            } else {
+                app.settings_open = true;
+            }
+            if let Some(found) = [
+                SettingsTab::Appearance,
+                SettingsTab::Glass,
+                SettingsTab::Layout,
+                SettingsTab::Library,
+                SettingsTab::Downloads,
+                SettingsTab::About,
+            ]
+            .into_iter()
+            .find(|candidate| candidate.key() == tab)
+            {
+                app.settings_tab = found;
             }
         }
 
@@ -2100,17 +2202,88 @@ impl PlayerApp {
         let painter = ui.painter().clone();
         let cy = rect.center().y;
         let side = (rect.height() * 0.68).clamp(36.0, 50.0);
-        let margin = (rect.width() * 0.012).clamp(12.0, 20.0);
+        // In the rounded frameless window the + button (top left) and the
+        // close button (top right) share their centre with the corner arc,
+        // so their circles run parallel to the window corner. The bar is
+        // 2 x radius tall (see top_bar_height), so that centre is also the
+        // bar's middle.
+        let corner = self.window_corner_radius();
+        let concentric = self.custom_frame && corner > 0.0;
+        let margin = if concentric {
+            (corner - side * 0.5).max(4.0)
+        } else if self.custom_frame {
+            16.0
+        } else {
+            (rect.width() * 0.012).clamp(12.0, 20.0)
+        };
+
+        // Window controls (minimize · maximize · close) sit right of the
+        // settings gear, after a hairline divider; close is the rightmost.
+        let control = 38.0;
+        let close_center_x = if concentric {
+            rect.right() - corner
+        } else {
+            rect.right() - margin - control * 0.5
+        };
+        let first_control_x = close_center_x - 2.0 * (control + 2.0);
+        let divider_x = first_control_x - control * 0.5 - 6.0;
+
+        // The whole bar moves the window; the buttons drawn after this take
+        // the pointer where they are. Double-click maximizes.
+        if self.custom_frame {
+            let drag = ui.interact(rect, ui.scope_id().with("window-drag"), Sense::click_and_drag());
+            if drag.double_clicked() {
+                self.window_request = Some(WindowRequest::ToggleMaximize);
+            } else if drag.drag_started() {
+                self.window_request = Some(WindowRequest::Drag);
+            }
+        }
 
         let plus_rect = Rect::from_center_size(
             pos2(rect.left() + margin + side * 0.5, cy),
             vec2(side, side),
         );
         self.plus_rect = Some(plus_rect);
-        let settings_rect = Rect::from_center_size(
-            pos2(rect.right() - margin - side * 0.5, cy),
-            vec2(side, side),
-        );
+        let settings_center_x = if self.custom_frame {
+            divider_x - 12.0 - side * 0.5
+        } else {
+            rect.right() - margin - side * 0.5
+        };
+        let settings_rect =
+            Rect::from_center_size(pos2(settings_center_x, cy), vec2(side, side));
+
+        if self.custom_frame {
+            painter.line_segment(
+                [pos2(divider_x, cy - 14.0), pos2(divider_x, cy + 14.0)],
+                Stroke::new(1.0, Color32::from_white_alpha(26)),
+            );
+            let mut x = first_control_x;
+            let maximize_glyph = if self.window_maximized {
+                Glyph::Restore
+            } else {
+                Glyph::Maximize
+            };
+            for (id, glyph, danger, request, hint) in [
+                ("window-min", Glyph::Minimize, false, WindowRequest::Minimize, "Minimize"),
+                (
+                    "window-max",
+                    maximize_glyph,
+                    false,
+                    WindowRequest::ToggleMaximize,
+                    if self.window_maximized { "Restore" } else { "Maximize" },
+                ),
+                ("window-close", Glyph::Close, true, WindowRequest::Close, "Close"),
+            ] {
+                let button = Rect::from_center_size(pos2(x, cy), vec2(control, control));
+                if ui::window_button(ui, button, id, glyph, danger, &theme)
+                    .on_hover_text(hint)
+                    .clicked()
+                {
+                    self.window_request = Some(request);
+                }
+                x += control + 2.0;
+            }
+        }
 
         // The mini player lives on the left, next to the add button, with the
         // search bar filling the gap up to the settings button. It only shows
@@ -2245,7 +2418,7 @@ impl PlayerApp {
             ui::paint_glyph(
                 ui.painter(),
                 pos2(search_rect.left() + 17.0, search_rect.center().y),
-                17.0,
+                24.0,
                 Glyph::Search,
                 theme.muted(),
             );
@@ -2282,6 +2455,32 @@ impl PlayerApp {
 
         if let Some(mini_rect) = mini_rect {
             self.mini_player(ui, mini_rect, &theme);
+        }
+
+        // Library status, right-aligned before the settings button: a small
+        // live dot and how many songs the library holds. Hidden when the
+        // search bar leaves no room for it.
+        {
+            let status = if self.scanning {
+                "Scanning library…".to_string()
+            } else {
+                match self.tracks.len() {
+                    1 => "Local · 1 track".to_string(),
+                    count => format!("Local · {count} tracks"),
+                }
+            };
+            let font = FontId::proportional(12.0);
+            let galley = painter.layout_no_wrap(status, font, theme.muted());
+            let text_right = settings_rect.left() - 18.0;
+            let dot_x = text_right - galley.size().x - 12.0;
+            if dot_x - 6.0 > search_rect.right() + 16.0 {
+                painter.circle_filled(pos2(dot_x, cy), 4.0, theme.accent_b);
+                painter.galley(
+                    pos2(text_right - galley.size().x, cy - galley.size().y * 0.5),
+                    galley,
+                    theme.muted(),
+                );
+            }
         }
 
         if ui::circle_button(
@@ -2457,15 +2656,12 @@ impl PlayerApp {
         self.status_toast(ui, frame);
     }
 
+    /// Where a component sits: its grid cells laid out with the current
+    /// spacing as gutters, so changing the spacing moves every component
+    /// at once without touching the layout.
     fn panel_rect(&self, content: Rect, kind: PanelKind) -> Rect {
         let panel = self.config.ui.panels[kind.index()];
-        Rect::from_min_size(
-            pos2(
-                content.left() + panel.x * content.width(),
-                content.top() + panel.y * content.height(),
-            ),
-            vec2(panel.w * content.width(), panel.h * content.height()),
-        )
+        Cells::of(&panel).rect(content, self.config.ui.component_gap.max(0.0))
     }
 
     fn draw_panel(&mut self, ui: &mut Ui, content: Rect, kind: PanelKind) {
@@ -2514,16 +2710,30 @@ impl PlayerApp {
     }
 
     fn settings_heading(ui: &mut Ui, theme: &Theme, title: &str, help: &str) {
-        ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new(title)
-                .size(10.5)
-                .color(theme.muted())
-                .strong(),
+        // Sections are separated by air and a hairline; the title is a small
+        // bright caps label with an accent tick, the help text sits below it.
+        ui.add_space(10.0);
+        let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+        ui.painter()
+            .rect_filled(line, 0.0, Color32::from_white_alpha(14));
+        ui.add_space(8.0);
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
+        ui.painter().rect_filled(
+            Rect::from_center_size(pos2(row.left() + 1.5, row.center().y), vec2(3.0, 12.0)),
+            1.5,
+            theme.accent_b,
+        );
+        ui.painter().text(
+            pos2(row.left() + 10.0, row.center().y),
+            Align2::LEFT_CENTER,
+            title,
+            FontId::proportional(11.5),
+            theme::with_alpha(theme.text(), 230),
         );
         if !help.is_empty() {
-            ui.label(egui::RichText::new(help).size(10.0).color(theme.faint()));
+            ui.label(egui::RichText::new(help).size(10.5).color(theme.faint()));
         }
+        ui.add_space(2.0);
     }
 
     fn panel_header(ui: &mut Ui, theme: &Theme, title: &str, meta: &str) {
@@ -2797,6 +3007,10 @@ impl PlayerApp {
                     });
                 });
         } else {
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_secs())
+                .unwrap_or(0);
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -2868,7 +3082,31 @@ impl PlayerApp {
                     let text_left = cover.right() + 9.0;
                     let wide = row.width() > 215.0;
                     let time_width = if wide { 36.0 } else { 0.0 };
-                    let text_width = (row.right() - 8.0 - time_width - text_left).max(20.0);
+                    // Songs added in the last 24 hours (fresh downloads) get a
+                    // small NEW badge before the duration.
+                    let is_new = wide
+                        && track.added > 0
+                        && now_secs.saturating_sub(track.added) < 24 * 60 * 60;
+                    let badge_width = if is_new { 34.0 } else { 0.0 };
+                    if is_new {
+                        let badge = Rect::from_min_size(
+                            pos2(
+                                row.right() - 8.0 - time_width - badge_width,
+                                row.center().y - 8.0,
+                            ),
+                            vec2(badge_width - 4.0, 16.0),
+                        );
+                        painter.rect_filled(badge, 8.0, theme::with_alpha(theme.accent_a, 48));
+                        painter.text(
+                            badge.center(),
+                            Align2::CENTER_CENTER,
+                            "NEW",
+                            FontId::proportional(8.5),
+                            theme.text(),
+                        );
+                    }
+                    let text_width =
+                        (row.right() - 8.0 - time_width - badge_width - text_left).max(20.0);
                     let title_font = FontId::proportional(12.0);
                     let artist_font = FontId::proportional(10.5);
                     let title_color = theme.text();
@@ -3223,10 +3461,16 @@ impl PlayerApp {
         };
         let art = rect.shrink(border_inset);
 
+        let side_cover = self.config.ui.player_layout == PlayerLayout::SideCover;
+
         // The artwork is the panel's own background image, painted here on top
         // of the card (or the glass face) so nothing tints it: the theme
         // colours the chrome, the cover stays exactly as it was mastered.
-        self.paint_player_art(ui.painter(), rect, &theme);
+        // The side-cover layout keeps the panel's own surface instead and
+        // shows the artwork as a square beside the song details.
+        if !side_cover {
+            self.paint_player_art(ui.painter(), rect, &theme);
+        }
 
         let title = self
             .track()
@@ -3279,47 +3523,147 @@ impl PlayerApp {
             );
         }
 
-        let controls_y = bottom - 22.0;
-        let seek_y = controls_y - 34.0;
+        let controls_y = bottom - 26.0;
+        let play_size = (rect.height() * 0.11).clamp(36.0, 52.0);
+        let seek_y = controls_y - play_size * 0.5 - 16.0;
         let text_y = seek_y - 46.0;
 
-        // A blurred dark spot that gradually soaks into the artwork behind
-        // the song text and the transport — no box, no hard edges. Stacked
-        // radial ramps build a smooth falloff.
-        let spot = pos2(rect.center().x, seek_y - 6.0);
-        let reach = ((right - left) * 0.78).max(160.0);
-        theme::radial_glow(ui.painter(), spot, reach, Color32::BLACK, 36);
-        theme::radial_glow(ui.painter(), spot, reach * 0.62, Color32::BLACK, 32);
-        theme::radial_glow(ui.painter(), spot, reach * 0.36, Color32::BLACK, 38);
+        // Side-cover layout: the square is as large as the space between the
+        // header and the seek bar allows, up to 45% of the width.
+        let cover_rect = if side_cover {
+            let cover_bottom = seek_y - 26.0;
+            let cover_top = rect.top() + pad + 24.0;
+            let size = (cover_bottom - cover_top)
+                .min((right - left) * 0.45)
+                .min(280.0);
+            (size >= 64.0).then(|| {
+                Rect::from_min_size(pos2(left, cover_bottom - size), vec2(size, size))
+            })
+        } else {
+            None
+        };
 
-        let clip = Rect::from_min_max(pos2(left, text_y - 40.0), pos2(right, seek_y + 10.0));
-        let text_painter = ui.painter().with_clip_rect(clip);
-        text_painter.text(
-            pos2(left, text_y),
-            Align2::LEFT_CENTER,
-            ui::ellipsize(
-                &text_painter,
-                &title,
-                &FontId::proportional(title_size),
+        if side_cover {
+            if let Some(cover) = cover_rect {
+                self.paint_player_cover(ui.painter(), cover, &theme);
+            }
+            let text_left = cover_rect.map_or(left, |cover| cover.right() + 20.0);
+            let text_bottom = cover_rect.map_or(seek_y - 26.0, |cover| cover.bottom() - 2.0);
+            let width = (right - text_left).max(0.0);
+            let (artist, details) = self
+                .track()
+                .map(|track| {
+                    let format = track
+                        .path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .map(|ext| ext.to_ascii_uppercase())
+                        .unwrap_or_default();
+                    let details = [track.album.as_str(), format.as_str()]
+                        .iter()
+                        .filter(|part| !part.is_empty())
+                        .copied()
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    (track.artist.clone(), details)
+                })
+                .unwrap_or_else(|| ("Pick a track from your library".to_string(), String::new()));
+
+            // Status chips under the song details: what is shaping the sound.
+            let mut y = text_bottom;
+            let chips: Vec<&str> = [
+                (self.eq_active, "EQ ON"),
+                (self.spatial_active, "SPATIAL ON"),
+            ]
+            .iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, label)| *label)
+            .collect();
+            if !chips.is_empty() {
+                let font = FontId::proportional(9.5);
+                let mut x = text_left;
+                for label in chips {
+                    let galley =
+                        ui.painter()
+                            .layout_no_wrap(label.to_string(), font.clone(), theme.accent_b);
+                    let chip = Rect::from_min_size(
+                        pos2(x, y - 22.0),
+                        vec2(galley.size().x + 18.0, 22.0),
+                    );
+                    if chip.right() > right {
+                        break;
+                    }
+                    ui.painter().rect(
+                        chip,
+                        11.0,
+                        theme::with_alpha(theme.accent_b, 28),
+                        egui::Stroke::new(1.0, theme::with_alpha(theme.accent_b, 110)),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().galley(
+                        chip.center() - galley.size() / 2.0,
+                        galley,
+                        theme.accent_b,
+                    );
+                    x = chip.right() + 6.0;
+                }
+                y -= 22.0 + 10.0;
+            }
+
+            let lines = [
+                (details, FontId::proportional(11.5), theme.muted()),
+                (artist, FontId::proportional(14.0), theme::with_alpha(theme.text(), 220)),
+                (title.clone(), FontId::proportional(title_size), theme.text()),
+            ];
+            // Laid out bottom-up so the text sits level with the cover's base.
+            for (text, font, color) in lines {
+                if text.is_empty() {
+                    continue;
+                }
+                let line = ui::ellipsize(ui.painter(), &text, &font, color, width);
+                ui.painter()
+                    .text(pos2(text_left, y), Align2::LEFT_BOTTOM, line, font.clone(), color);
+                y -= font.size * 1.25 + 4.0;
+            }
+        } else {
+            // A blurred dark spot that gradually soaks into the artwork behind
+            // the song text and the transport — no box, no hard edges. Stacked
+            // radial ramps build a smooth falloff.
+            let spot = pos2(rect.center().x, seek_y - 6.0);
+            let reach = ((right - left) * 0.78).max(160.0);
+            theme::radial_glow(ui.painter(), spot, reach, Color32::BLACK, 36);
+            theme::radial_glow(ui.painter(), spot, reach * 0.62, Color32::BLACK, 32);
+            theme::radial_glow(ui.painter(), spot, reach * 0.36, Color32::BLACK, 38);
+
+            let clip = Rect::from_min_max(pos2(left, text_y - 40.0), pos2(right, seek_y + 10.0));
+            let text_painter = ui.painter().with_clip_rect(clip);
+            text_painter.text(
+                pos2(left, text_y),
+                Align2::LEFT_CENTER,
+                ui::ellipsize(
+                    &text_painter,
+                    &title,
+                    &FontId::proportional(title_size),
+                    theme.text(),
+                    right - left,
+                ),
+                FontId::proportional(title_size),
                 theme.text(),
-                right - left,
-            ),
-            FontId::proportional(title_size),
-            theme.text(),
-        );
-        text_painter.text(
-            pos2(left, text_y + title_size * 0.86 + 8.0),
-            Align2::LEFT_CENTER,
-            ui::ellipsize(
-                &text_painter,
-                &artist,
-                &FontId::proportional(12.5),
+            );
+            text_painter.text(
+                pos2(left, text_y + title_size * 0.86 + 8.0),
+                Align2::LEFT_CENTER,
+                ui::ellipsize(
+                    &text_painter,
+                    &artist,
+                    &FontId::proportional(12.5),
+                    theme.muted(),
+                    right - left,
+                ),
+                FontId::proportional(12.5),
                 theme.muted(),
-                right - left,
-            ),
-            FontId::proportional(12.5),
-            theme.muted(),
-        );
+            );
+        }
 
         let time_width = 38.0;
         ui.painter().text(
@@ -3354,16 +3698,20 @@ impl PlayerApp {
         }
 
         let center_x = rect.center().x;
-        let play_size = (rect.height() * 0.085).clamp(30.0, 42.0);
+        // play_size is set with the control row, above.
         let play_rect =
             Rect::from_center_size(pos2(center_x, controls_y), vec2(play_size, play_size));
+        // Transport: prev · PLAY · next centred; shuffle and repeat as icon
+        // toggles on the left; volume on the right.
+        let skip = play_size * 0.8;
+        let mode = (play_size * 0.66).max(28.0);
         let prev_rect = Rect::from_center_size(
-            pos2(center_x - play_size * 1.2, controls_y),
-            vec2(play_size * 0.62, play_size * 0.62),
+            pos2(center_x - play_size * 1.35, controls_y),
+            vec2(skip, skip),
         );
         let next_rect = Rect::from_center_size(
-            pos2(center_x + play_size * 1.2, controls_y),
-            vec2(play_size * 0.62, play_size * 0.62),
+            pos2(center_x + play_size * 1.35, controls_y),
+            vec2(skip, skip),
         );
         let glyph = if self.is_playing() {
             Glyph::Pause
@@ -3410,38 +3758,42 @@ impl PlayerApp {
             self.advance(1, false);
         }
 
-        if rect.width() > 390.0 {
-            let shuffle_rect =
-                Rect::from_center_size(pos2(left + 38.0, controls_y), vec2(76.0, 24.0));
-            let repeat_rect =
-                Rect::from_center_size(pos2(left + 122.0, controls_y), vec2(82.0, 24.0));
-            if ui::chip_solid(
+        if rect.width() > 300.0 {
+            let shuffle_rect = Rect::from_center_size(
+                pos2(left + mode * 0.5, controls_y),
+                vec2(mode, mode),
+            );
+            let repeat_rect = Rect::from_center_size(
+                pos2(left + mode * 1.5 + 10.0, controls_y),
+                vec2(mode, mode),
+            );
+            if ui::toggle_icon_button(
                 ui,
                 shuffle_rect,
                 "shuffle",
-                "SHUFFLE",
+                Glyph::Shuffle,
                 self.shuffle,
                 &theme,
-                GlassSlot::PlayerChip,
             )
+            .on_hover_text(if self.shuffle { "Shuffle: on" } else { "Shuffle: off" })
             .clicked()
             {
                 self.shuffle = !self.shuffle;
             }
-            let repeat_label = match self.repeat {
-                Repeat::Off => "REPEAT",
-                Repeat::All => "REPEAT ALL",
-                Repeat::One => "REPEAT 1",
+            let (repeat_glyph, repeat_hint) = match self.repeat {
+                Repeat::Off => (Glyph::Repeat, "Repeat: off"),
+                Repeat::All => (Glyph::Repeat, "Repeat: all"),
+                Repeat::One => (Glyph::RepeatOne, "Repeat: this song"),
             };
-            if ui::chip_solid(
+            if ui::toggle_icon_button(
                 ui,
                 repeat_rect,
                 "repeat",
-                repeat_label,
+                repeat_glyph,
                 self.repeat != Repeat::Off,
                 &theme,
-                GlassSlot::PlayerChip,
             )
+            .on_hover_text(repeat_hint)
             .clicked()
             {
                 self.repeat = match self.repeat {
@@ -3452,10 +3804,11 @@ impl PlayerApp {
             }
         }
 
-        if rect.width() > 510.0 {
-            let mute = Rect::from_center_size(pos2(right - 12.0, controls_y), vec2(28.0, 28.0));
+        if rect.width() > 400.0 {
+            let mute = Rect::from_center_size(pos2(right - 14.0, controls_y), vec2(30.0, 30.0));
+            let volume_width = if rect.width() > 520.0 { 96.0 } else { 64.0 };
             let volume_rect = Rect::from_min_max(
-                pos2(mute.left() - 106.0, controls_y - 9.0),
+                pos2(mute.left() - 10.0 - volume_width, controls_y - 9.0),
                 pos2(mute.left() - 10.0, controls_y + 9.0),
             );
             if ui::glyph_button_solid(
@@ -3489,8 +3842,13 @@ impl PlayerApp {
             }
         }
 
+        let click_area = if side_cover {
+            cover_rect.unwrap_or(Rect::NOTHING)
+        } else {
+            Rect::from_min_max(art.min, pos2(art.right(), seek_y - 18.0))
+        };
         let cover_click = ui.interact(
-            Rect::from_min_max(art.min, pos2(art.right(), seek_y - 18.0)),
+            click_area,
             ui.scope_id().with("player-cover-click"),
             Sense::click(),
         );
@@ -3502,16 +3860,31 @@ impl PlayerApp {
     fn downloader_panel(&mut self, ui: &mut Ui) {
         let theme = self.theme;
         let active = self.manager.queued_or_running();
-        Self::panel_header(
-            ui,
-            &theme,
-            "DOWNLOADER",
-            &if active > 0 {
-                format!("{active} active")
-            } else {
+        let summary = {
+            let count = |wanted: JobState| {
+                self.manager
+                    .jobs()
+                    .iter()
+                    .filter(|job| job.state == wanted)
+                    .count()
+            };
+            let parts: Vec<String> = [
+                (count(JobState::Running), "running"),
+                (count(JobState::Queued), "queued"),
+                (count(JobState::Done), "done"),
+                (count(JobState::Failed), "failed"),
+            ]
+            .iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, label)| format!("{n} {label}"))
+            .collect();
+            if parts.is_empty() {
                 "idle".to_string()
-            },
-        );
+            } else {
+                parts.join(" · ")
+            }
+        };
+        Self::panel_header(ui, &theme, "DOWNLOADER", &summary);
 
         let mut child = ui.new_child(
             UiBuilder::new()
@@ -3614,6 +3987,17 @@ impl PlayerApp {
                 .size(10.5)
                 .color(theme.faint()),
         );
+        let folder = self.download_destination_folder();
+        child
+            .add(
+                egui::Label::new(
+                    egui::RichText::new(format!("Saving to  {}", folder.display()))
+                        .size(10.5)
+                        .color(theme.muted()),
+                )
+                .truncate(),
+            )
+            .on_hover_text(folder.display().to_string());
 
         let mut quality_clicked = None;
         let mut parallel_clicked = None;
@@ -3927,28 +4311,43 @@ impl PlayerApp {
                             JobState::Done | JobState::Cancelled => theme.muted(),
                             _ => theme.text(),
                         };
+                        // Status dot: accent while working, green when done,
+                        // red when it failed, dim while waiting.
+                        let status_color = match state {
+                            JobState::Running => theme.accent_a,
+                            JobState::Done => theme.success(),
+                            JobState::Failed => theme.danger(),
+                            JobState::Queued | JobState::Cancelled => {
+                                theme::with_alpha(theme.text(), 50)
+                            }
+                        };
+                        painter.circle_filled(
+                            pos2(row.left() + 5.0, row.top() + 13.0),
+                            4.0,
+                            status_color,
+                        );
                         painter.text(
-                            pos2(row.left(), row.top() + 13.0),
+                            pos2(row.left() + 14.0, row.top() + 13.0),
                             Align2::LEFT_CENTER,
                             ui::ellipsize(
                                 painter,
                                 title,
                                 &FontId::proportional(11.5),
                                 title_color,
-                                row.width() - 58.0,
+                                row.width() - 72.0,
                             ),
                             FontId::proportional(11.5),
                             title_color,
                         );
                         painter.text(
-                            pos2(row.left(), row.top() + 27.0),
+                            pos2(row.left() + 14.0, row.top() + 27.0),
                             Align2::LEFT_CENTER,
                             ui::ellipsize(
                                 painter,
                                 detail,
                                 &FontId::proportional(9.5),
                                 theme.faint(),
-                                row.width() - 58.0,
+                                row.width() - 72.0,
                             ),
                             FontId::proportional(9.5),
                             theme.faint(),
@@ -3969,19 +4368,21 @@ impl PlayerApp {
                             Align2::RIGHT_CENTER,
                             state_text,
                             FontId::proportional(9.5),
-                            if *state == JobState::Failed {
-                                theme.danger()
-                            } else {
-                                theme.muted()
+                            match state {
+                                JobState::Failed => theme.danger(),
+                                JobState::Done => theme.success(),
+                                _ => theme.muted(),
                             },
                         );
                         let bar = Rect::from_min_max(
-                            pos2(row.left(), row.bottom() - 6.0),
+                            pos2(row.left() + 14.0, row.bottom() - 6.0),
                             pos2(row.right() - 18.0, row.bottom() - 3.0),
                         );
                         let bar_color = if *state == JobState::Failed {
                             theme.danger()
-                        } else if matches!(state, JobState::Done | JobState::Cancelled) {
+                        } else if *state == JobState::Done {
+                            theme::with_alpha(theme.success(), 150)
+                        } else if *state == JobState::Cancelled {
                             theme::with_alpha(theme.accent_b, 120)
                         } else {
                             theme.accent_a
@@ -4018,7 +4419,7 @@ impl PlayerApp {
                             ui::paint_glyph(
                                 ui.painter(),
                                 cancel_rect.center(),
-                                12.0,
+                                18.0,
                                 Glyph::Close,
                                 if response.hovered() {
                                     theme.danger()
@@ -4567,7 +4968,7 @@ impl PlayerApp {
                     if ui::chip_button(
                         ui,
                         label,
-                        false,
+                        self.config.ui.eq_gains == gains,
                         50.0,
                         &theme,
                         GlassSlot::OptionChip,
@@ -4588,10 +4989,38 @@ impl PlayerApp {
         }
 
         let mut gains = self.config.ui.eq_gains;
-        let area = ui.available_rect_before_wrap();
-        let band_width = area.width() / EQ_BANDS as f32;
+        let mut area = ui.available_rect_before_wrap();
         let top = area.top() + 14.0;
         let bottom = area.bottom() - 20.0;
+
+        // A dB scale on the left and a dashed 0 dB line across the bands,
+        // when the component is wide and tall enough for them.
+        if area.width() >= 400.0 && bottom - top > 60.0 {
+            let scale_w = 40.0;
+            let font = FontId::proportional(8.5);
+            for (y, label) in [
+                (top, "+12 dB"),
+                ((top + bottom) * 0.5, "0"),
+                (bottom, "−12 dB"),
+            ] {
+                ui.painter().text(
+                    pos2(area.left(), y),
+                    Align2::LEFT_CENTER,
+                    label,
+                    font.clone(),
+                    theme.faint(),
+                );
+            }
+            area.min.x += scale_w;
+            let zero_y = (top + bottom) * 0.5;
+            theme::dashed_rect(
+                ui.painter(),
+                Rect::from_min_max(pos2(area.left(), zero_y), pos2(area.right(), zero_y)),
+                theme::with_alpha(theme.text(), 34),
+                4.0,
+            );
+        }
+        let band_width = area.width() / EQ_BANDS as f32;
         let mut changed = false;
         let mut dragging = false;
         let mut stopped = false;
@@ -4669,18 +5098,18 @@ impl PlayerApp {
                 pos2(x, bottom + 10.0),
                 Align2::CENTER_CENTER,
                 label,
-                FontId::proportional(8.5),
-                theme.faint(),
+                FontId::proportional(9.5),
+                theme.muted(),
             );
             painter.text(
                 pos2(x, top - 8.0),
                 Align2::CENTER_CENTER,
-                format!("{:+.0}", gains[index]),
-                FontId::proportional(8.0),
+                if gains[index].abs() < 0.5 { "0".to_string() } else { format!("{:+.0}", gains[index]) },
+                FontId::proportional(9.0),
                 if gains[index].abs() > 0.5 {
-                    theme.muted()
+                    theme.text()
                 } else {
-                    theme.faint()
+                    theme.muted()
                 },
             );
         }
@@ -5184,7 +5613,7 @@ impl PlayerApp {
         ui::paint_glyph(
             ui.painter(),
             center,
-            12.0,
+            20.0,
             Glyph::Volume,
             theme.bg(),
         );
@@ -5209,7 +5638,7 @@ impl PlayerApp {
             14.0,
             Stroke::new(1.2_f32, theme::with_alpha(theme.accent_b, 200)),
         );
-        ui::paint_glyph(ui.painter(), speaker, 14.0, Glyph::Volume, theme.text());
+        ui::paint_glyph(ui.painter(), speaker, 22.0, Glyph::Volume, theme.text());
 
         let label = format!(
             "{}AZ {:+.0}° · EL {:+.0}° · {:.2} m · H {:+.2} m",
@@ -5413,8 +5842,46 @@ impl PlayerApp {
         let bars = self.spectrum.len().max(1);
         let gap = 3.0;
         let bar_width = (rect.width() - gap * (bars - 1) as f32) / bars as f32;
-        let baseline = rect.bottom() - 12.0;
-        let max_height = rect.height() - 28.0;
+        // A frequency scale under the bars when there is room for it.
+        let show_scale = rect.height() > 90.0 && rect.width() > 160.0;
+        let baseline = rect.bottom() - if show_scale { 24.0 } else { 12.0 };
+        let max_height = baseline - rect.top() - 16.0;
+        if show_scale {
+            theme::dashed_rect(
+                ui.painter(),
+                Rect::from_min_max(
+                    pos2(rect.left(), baseline + 2.0),
+                    pos2(rect.right(), baseline + 2.0),
+                ),
+                theme::with_alpha(theme.accent_a, 170),
+                4.0,
+            );
+            // The bars span 30 Hz – 16 kHz on a log scale (see visualizer.rs).
+            let span = (16_000.0f32 / 30.0).ln();
+            for (hz, label) in [
+                (30.0f32, "30 Hz"),
+                (100.0, "100"),
+                (500.0, "500"),
+                (2_000.0, "2k"),
+                (16_000.0, "16 kHz"),
+            ] {
+                let t = (hz / 30.0).ln() / span;
+                let align = if t <= 0.0 {
+                    Align2::LEFT_BOTTOM
+                } else if t >= 1.0 {
+                    Align2::RIGHT_BOTTOM
+                } else {
+                    Align2::CENTER_BOTTOM
+                };
+                ui.painter().text(
+                    pos2(rect.left() + rect.width() * t, rect.bottom()),
+                    align,
+                    label,
+                    FontId::proportional(9.5),
+                    theme.faint(),
+                );
+            }
+        }
         for (index, value) in self.spectrum.iter().enumerate() {
             let height = (value * max_height).max(2.0);
             let x = rect.left() + index as f32 * (bar_width + gap);
@@ -5453,54 +5920,65 @@ impl PlayerApp {
 
     fn layout_overlay(&mut self, ui: &mut Ui, _frame: Rect, content: Rect) {
         let theme = self.theme;
-        // Components never come closer to each other than this.
+        // The grid gutters are the component spacing.
         let gap = self.config.ui.component_gap.max(0.0);
+        let (pitch_x, pitch_y, gap_x, gap_y) = grid_pitch(content, gap);
         let mut save = false;
         let mut hide: Option<usize> = None;
-        let mut guide_x: Option<f32> = None;
-        let mut guide_y: Option<f32> = None;
 
-        let all_rects: Vec<(usize, Rect)> = PANEL_KINDS
+        // Show the grid while editing, so it is clear where things can go.
+        for row in 0..GRID_ROWS {
+            for col in 0..GRID_COLS {
+                let cell = Cells { col, row, cols: 1, rows: 1 }.rect(content, gap);
+                ui.painter().rect_filled(cell, 4.0, Color32::from_white_alpha(7));
+            }
+        }
+
+        let visible: Vec<(usize, Cells)> = PANEL_KINDS
             .iter()
             .filter(|kind| self.config.ui.panels[kind.index()].visible)
-            .map(|kind| (kind.index(), self.panel_rect(content, *kind)))
+            .map(|kind| (kind.index(), Cells::of(&self.config.ui.panels[kind.index()])))
             .collect();
 
         for kind in PANEL_KINDS {
             if !self.config.ui.panels[kind.index()].visible {
                 continue;
             }
-            let rect = self.panel_rect(content, kind);
+            let index = kind.index();
+            let cells = Cells::of(&self.config.ui.panels[index]);
+            let rect = cells.rect(content, gap);
+            let others: Vec<Cells> = visible
+                .iter()
+                .filter(|(other, _)| *other != index)
+                .map(|(_, cells)| *cells)
+                .collect();
+            let fits = |candidate: Cells| !others.iter().any(|other| candidate.overlaps(*other));
+
+            let dragging_this = self
+                .layout_drag
+                .as_ref()
+                .is_some_and(|drag| drag.index == index);
             theme::dashed_rect(
                 ui.painter(),
                 rect,
-                theme::with_alpha(theme.accent_b, 220),
+                theme::with_alpha(theme.accent_b, if dragging_this { 255 } else { 200 }),
                 7.0,
             );
             ui.painter().rect_filled(
                 rect,
                 theme.radius,
-                Color32::from_rgba_unmultiplied(4, 4, 8, 36),
+                if dragging_this {
+                    theme::with_alpha(theme.accent_b, 40)
+                } else {
+                    Color32::from_rgba_unmultiplied(4, 4, 8, 36)
+                },
             );
             let label_width = (rect.width() - 46.0).clamp(72.0, 156.0);
-            let label_height = 22.0;
-            let above_y = rect.top() - label_height - 4.0;
-            let label_pos = if above_y >= content.top() {
-                pos2(rect.left(), above_y)
-            } else {
-                pos2(rect.left() + 8.0, rect.top() + 8.0)
-            };
-            let label = Rect::from_min_size(label_pos, vec2(label_width, label_height));
-            theme::paint_pill(
-                ui.painter(),
-                label,
-                &theme,
-                false,
-                false,
-                false,
-                false,
-                GlassSlot::None,
+            let label = Rect::from_min_size(
+                pos2(rect.left() + 8.0, rect.top() + 8.0),
+                vec2(label_width, 22.0),
             );
+            theme::paint_pill(ui.painter(), label, &theme, false, false, false, false, GlassSlot::None);
             let label_font = FontId::proportional(10.0);
             ui.painter().text(
                 pos2(label.left() + 9.0, label.center().y),
@@ -5518,152 +5996,81 @@ impl PlayerApp {
             ui.painter().text(
                 pos2(label.right() - 8.0, label.center().y),
                 Align2::RIGHT_CENTER,
-                format!("{:.0}×{:.0}", rect.width(), rect.height()),
+                format!("{}×{}", cells.cols, cells.rows),
                 FontId::proportional(8.5),
                 theme.muted(),
             );
 
-            let others: Vec<Rect> = all_rects
-                .iter()
-                .filter(|(index, _)| *index != kind.index())
-                .map(|(_, rect)| *rect)
-                .collect();
-
+            // Move: the component jumps cell to cell under the pointer and
+            // never lands on another one.
             let move_response = ui
-                .interact(
-                    rect,
-                    Id::unique(("layout-move", kind.index())),
-                    Sense::click_and_drag(),
-                )
+                .interact(rect, Id::unique(("layout-move", index)), Sense::click_and_drag())
                 .on_hover_cursor(CursorIcon::Grab);
-            // Smooth Android-home-screen dragging: the component follows the
-            // pointer exactly, slides around its siblings and never overlaps
-            // them. The grid snap happens once, animated, on release.
             if move_response.drag_started() {
                 let grab = move_response
                     .interact_pointer_pos()
                     .map(|pointer| pointer - rect.min)
                     .unwrap_or_else(|| rect.size() * 0.5);
-                self.layout_drag = Some(LayoutDrag {
-                    index: kind.index(),
-                    grab,
-                    resizing: false,
-                });
-                self.layout_anim = None;
+                self.layout_drag = Some(LayoutDrag { index, grab, resizing: false });
             }
             if move_response.dragged() {
+                ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
                 let grab = self
                     .layout_drag
                     .as_ref()
-                    .filter(|drag| !drag.resizing && drag.index == kind.index())
+                    .filter(|drag| !drag.resizing && drag.index == index)
                     .map(|drag| drag.grab)
                     .unwrap_or_else(|| rect.size() * 0.5);
-                let proposed = match move_response.interact_pointer_pos() {
-                    Some(pointer) => Rect::from_min_size(pointer - grab, rect.size()),
-                    None => Rect::from_min_size(rect.min + move_response.drag_delta(), rect.size()),
-                };
-                let resolved = resolve_layout_rect(proposed, &others, gap, content);
-                let panel = &mut self.config.ui.panels[kind.index()];
-                panel.x = (resolved.left() - content.left()) / content.width();
-                panel.y = (resolved.top() - content.top()) / content.height();
-                panel.w = resolved.width() / content.width();
-                panel.h = resolved.height() / content.height();
-                let (targets_x, targets_y) =
-                    layout_snap_targets(&others, content, gap, resolved.size());
-                guide_x = near_alignment(resolved.left(), &targets_x);
-                guide_y = near_alignment(resolved.top(), &targets_y);
+                if let Some(pointer) = move_response.interact_pointer_pos() {
+                    let top_left = pointer - grab;
+                    let col = ((top_left.x - content.left()) / pitch_x).round() as i32;
+                    let row = ((top_left.y - content.top()) / pitch_y).round() as i32;
+                    let candidate = Cells {
+                        col: col.clamp(0, GRID_COLS - cells.cols),
+                        row: row.clamp(0, GRID_ROWS - cells.rows),
+                        ..cells
+                    };
+                    if candidate != cells && fits(candidate) {
+                        candidate.store(&mut self.config.ui.panels[index]);
+                    }
+                }
             }
             if move_response.drag_stopped() {
-                let current = self.panel_rect(content, kind);
-                let (targets_x, targets_y) =
-                    layout_snap_targets(&others, content, gap, current.size());
-                let snapped = resolve_layout_rect(
-                    Rect::from_min_size(
-                        pos2(
-                            snap_or_grid(current.left(), &targets_x),
-                            snap_or_grid(current.top(), &targets_y),
-                        ),
-                        current.size(),
-                    ),
-                    &others,
-                    gap,
-                    content,
-                );
                 self.layout_drag = None;
-                self.layout_anim = Some(LayoutAnim {
-                    index: kind.index(),
-                    from: current.min.to_vec2(),
-                    to: snapped.min.to_vec2(),
-                    resizing: false,
-                    start: Instant::now(),
-                });
+                save = true;
             }
 
+            // Resize: the corner handle grows or shrinks by whole cells.
             let handle = Rect::from_center_size(
                 pos2(rect.right() - 13.0, rect.bottom() - 13.0),
                 vec2(26.0, 26.0),
             );
             let resize_response = ui
-                .interact(
-                    handle,
-                    Id::unique(("layout-resize", kind.index())),
-                    Sense::click_and_drag(),
-                )
+                .interact(handle, Id::unique(("layout-resize", index)), Sense::click_and_drag())
                 .on_hover_cursor(CursorIcon::ResizeNwSe);
-            ui.painter()
-                .circle_filled(handle.center(), 8.0, theme.accent_b);
+            ui.painter().circle_filled(handle.center(), 8.0, theme.accent_b);
             ui.painter()
                 .circle_stroke(handle.center(), 8.0, Stroke::new(1.0_f32, theme.text()));
             if resize_response.drag_started() {
-                self.layout_drag = Some(LayoutDrag {
-                    index: kind.index(),
-                    grab: Vec2::ZERO,
-                    resizing: true,
-                });
-                self.layout_anim = None;
+                self.layout_drag = Some(LayoutDrag { index, grab: Vec2::ZERO, resizing: true });
             }
             if resize_response.dragged() {
-                let corner = resize_response
-                    .interact_pointer_pos()
-                    .unwrap_or(rect.right_bottom());
-                let proposed = Rect::from_min_max(
-                    rect.min,
-                    pos2(
-                        corner.x.max(rect.left() + 80.0),
-                        corner.y.max(rect.top() + 60.0),
-                    ),
-                );
-                let resized = clamp_layout_resize(proposed, &others, gap, content);
-                let panel = &mut self.config.ui.panels[kind.index()];
-                panel.w = resized.width() / content.width();
-                panel.h = resized.height() / content.height();
-                let (targets_x, targets_y) = layout_resize_targets(&others, content, gap);
-                guide_x = near_alignment(resized.right(), &targets_x);
-                guide_y = near_alignment(resized.bottom(), &targets_y);
+                if let Some(pointer) = resize_response.interact_pointer_pos() {
+                    let cols = ((pointer.x - rect.left() + gap_x) / pitch_x).round() as i32;
+                    let rows = ((pointer.y - rect.top() + gap_y) / pitch_y).round() as i32;
+                    let candidate = Cells {
+                        cols: cols.clamp(GRID_MIN_COLS, GRID_COLS - cells.col),
+                        rows: rows.clamp(GRID_MIN_ROWS, GRID_ROWS - cells.row),
+                        ..cells
+                    };
+                    if candidate != cells && fits(candidate) {
+                        candidate.store(&mut self.config.ui.panels[index]);
+                    }
+                }
             }
             if resize_response.drag_stopped() {
-                let current = self.panel_rect(content, kind);
-                let (targets_x, targets_y) = layout_resize_targets(&others, content, gap);
-                let target = clamp_layout_resize(
-                    Rect::from_min_max(
-                        current.min,
-                        pos2(
-                            snap_or_grid(current.right(), &targets_x),
-                            snap_or_grid(current.bottom(), &targets_y),
-                        ),
-                    ),
-                    &others,
-                    gap,
-                    content,
-                );
                 self.layout_drag = None;
-                self.layout_anim = Some(LayoutAnim {
-                    index: kind.index(),
-                    from: current.size(),
-                    to: target.size(),
-                    resizing: true,
-                    start: Instant::now(),
-                });
+                save = true;
             }
 
             let delete_rect = Rect::from_center_size(
@@ -5688,26 +6095,13 @@ impl PlayerApp {
             ui::paint_glyph(
                 ui.painter(),
                 delete_rect.center(),
-                11.0,
+                18.0,
                 Glyph::Close,
                 Color32::WHITE,
             );
             if delete_response.clicked() {
                 hide = Some(kind.index());
             }
-        }
-
-        if let Some(x) = guide_x {
-            ui.painter().line_segment(
-                [pos2(x, content.top()), pos2(x, content.bottom())],
-                Stroke::new(1.0_f32, theme::with_alpha(theme.accent_b, 150)),
-            );
-        }
-        if let Some(y) = guide_y {
-            ui.painter().line_segment(
-                [pos2(content.left(), y), pos2(content.right(), y)],
-                Stroke::new(1.0_f32, theme::with_alpha(theme.accent_b, 150)),
-            );
         }
 
         if let Some(index) = hide {
@@ -5719,44 +6113,6 @@ impl PlayerApp {
         }
     }
 
-    /// Glides a just-dropped component from its drag position to the snapped
-    /// one, then saves the layout. Runs every frame so the glide also
-    /// finishes after the user leaves layout mode.
-    fn advance_layout_anim(&mut self, ctx: &egui::Context) {
-        let Some(anim) = self.layout_anim.as_ref() else {
-            return;
-        };
-        let (index, from, to, resizing, start) =
-            (anim.index, anim.from, anim.to, anim.resizing, anim.start);
-        let screen = ctx.content_rect();
-        let (_, frame_rect) = Self::layout_rects(screen);
-        let content = Self::dashboard_content(frame_rect);
-        if content.width() <= 0.0 || content.height() <= 0.0 {
-            self.layout_anim = None;
-            return;
-        }
-
-        let progress = (start.elapsed().as_secs_f32() / 0.24).clamp(0.0, 1.0);
-        // Ease-out quartic: a very gentle landing on the snapped position.
-        let rest = 1.0 - progress;
-        let eased = 1.0 - rest * rest * rest * rest;
-        let value = from + (to - from) * eased;
-        let panel = &mut self.config.ui.panels[index];
-        if resizing {
-            panel.w = (value.x / content.width()).max(0.02);
-            panel.h = (value.y / content.height()).max(0.02);
-        } else {
-            panel.x = (value.x - content.left()) / content.width();
-            panel.y = (value.y - content.top()) / content.height();
-        }
-
-        if progress >= 1.0 {
-            self.layout_anim = None;
-            self.save_config();
-        } else {
-            ctx.request_repaint();
-        }
-    }
 
     /* ---------- overlays ---------- */
 
@@ -5812,49 +6168,36 @@ impl PlayerApp {
     /// Drops a component into the first free spot of the dashboard grid.
     fn place_panel(&mut self, kind: PanelKind) {
         let index = kind.index();
-        let w = self.config.ui.panels[index].w.clamp(0.18, 0.62);
-        let h = self.config.ui.panels[index].h.clamp(0.14, 0.58);
-        let margin = 0.012;
-
-        let others: Vec<(f32, f32, f32, f32)> = PANEL_KINDS
+        let wanted = Cells::of(&self.config.ui.panels[index]);
+        let cols = wanted.cols.clamp(GRID_MIN_COLS, 12);
+        let rows = wanted.rows.clamp(GRID_MIN_ROWS, 7);
+        let others: Vec<Cells> = PANEL_KINDS
             .iter()
             .filter(|other| other.index() != index)
             .filter(|other| self.config.ui.panels[other.index()].visible)
-            .map(|other| {
-                let panel = self.config.ui.panels[other.index()];
-                (panel.x, panel.y, panel.w, panel.h)
-            })
+            .map(|other| Cells::of(&self.config.ui.panels[other.index()]))
             .collect();
 
-        let overlaps = |x: f32, y: f32| {
-            others.iter().any(|(ox, oy, ow, oh)| {
-                x < ox + ow + margin
-                    && x + w + margin > *ox
-                    && y < oy + oh + margin
-                    && y + h + margin > *oy
-            })
-        };
-
+        // First free spot, row by row; if the grid is full it goes on top in
+        // the middle and can be moved from there.
         let mut placement = None;
-        let mut y = 0.01;
-        while y + h <= 0.99 && placement.is_none() {
-            let mut x = 0.01;
-            while x + w <= 0.99 {
-                if !overlaps(x, y) {
-                    placement = Some((x, y));
-                    break;
+        'search: for row in 0..=(GRID_ROWS - rows) {
+            for col in 0..=(GRID_COLS - cols) {
+                let candidate = Cells { col, row, cols, rows };
+                if !others.iter().any(|other| candidate.overlaps(*other)) {
+                    placement = Some(candidate);
+                    break 'search;
                 }
-                x += 0.02;
             }
-            y += 0.02;
         }
-
-        let (x, y) = placement.unwrap_or((0.34, 0.34));
+        let cells = placement.unwrap_or(Cells {
+            col: (GRID_COLS - cols) / 2,
+            row: (GRID_ROWS - rows) / 2,
+            cols,
+            rows,
+        });
         let panel = &mut self.config.ui.panels[index];
-        panel.x = x;
-        panel.y = y;
-        panel.w = w;
-        panel.h = h;
+        cells.store(panel);
         panel.visible = true;
     }
 
@@ -6315,11 +6658,66 @@ impl PlayerApp {
 
     /* ---------- settings ---------- */
 
+    /// Settings controls in the design's style: thin sliders that fill with
+    /// the accent and end in a round white knob, soft dark number and text
+    /// boxes with hairline borders, accent checkboxes, rounded colour wells.
+    fn style_settings_controls(ui: &mut Ui, theme: &Theme) {
+        let style = ui.style_mut();
+        style.spacing.slider_width = 150.0;
+        style.spacing.slider_rail_height = 4.0;
+        style.spacing.interact_size.y = 26.0;
+        style.spacing.icon_width = 16.0;
+        style.spacing.icon_width_inner = 9.0;
+        style.spacing.button_padding = vec2(8.0, 4.0);
+
+        let visuals = &mut style.visuals;
+        visuals.slider_trailing_fill = true;
+        visuals.handle_shape = egui::style::HandleShape::Circle;
+        visuals.selection.bg_fill = theme.accent_a;
+        visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+        visuals.extreme_bg_color = Color32::from_black_alpha(90);
+        visuals.text_edit_bg_color = Some(Color32::from_black_alpha(90));
+
+        let radius = egui::CornerRadius::same(8);
+        let quiet = Color32::from_white_alpha(14);
+        let rim = Color32::from_white_alpha(26);
+        for (state, fill, border, ink) in [
+            (&mut visuals.widgets.inactive, quiet, rim, theme.text()),
+            (
+                &mut visuals.widgets.hovered,
+                Color32::from_white_alpha(22),
+                theme::with_alpha(theme.accent_b, 150),
+                Color32::WHITE,
+            ),
+            (
+                &mut visuals.widgets.active,
+                Color32::from_white_alpha(30),
+                theme.accent_b,
+                Color32::WHITE,
+            ),
+            (
+                &mut visuals.widgets.open,
+                Color32::from_white_alpha(22),
+                theme::with_alpha(theme.accent_b, 150),
+                Color32::WHITE,
+            ),
+        ] {
+            state.bg_fill = fill;
+            state.weak_bg_fill = fill;
+            state.bg_stroke = Stroke::new(1.0, border);
+            state.corner_radius = radius;
+            state.fg_stroke = Stroke::new(1.5, ink);
+            state.expansion = 0.0;
+        }
+        visuals.widgets.noninteractive.corner_radius = radius;
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, Color32::from_white_alpha(18));
+    }
+
     fn settings_modal(&mut self, ctx: &egui::Context) {
         let theme = self.theme;
         let screen = ctx.content_rect();
-        let width = (screen.width() * 0.82).min(780.0);
-        let height = (screen.height() * 0.86).min(650.0);
+        let width = (screen.width() * 0.86).min(940.0);
+        let height = (screen.height() * 0.86).min(690.0);
         let modal = Rect::from_center_size(screen.center(), vec2(width, height));
 
         let mut close = false;
@@ -6335,23 +6733,46 @@ impl PlayerApp {
                 let mut modal_ui =
                     ui.new_child(UiBuilder::new().max_rect(modal).id_salt("settings-card"));
                 modal_ui.set_clip_rect(modal.expand(4.0));
-                // A glass modal sits over a busy dashboard; keep its base dark
-                // enough that the controls stay legible through the face. The
-                // real wgpu pass supplies its own face instead.
-                if !(theme.foreground_only && theme.real_glass) {
-                    modal_ui.painter().rect_filled(
-                        modal,
-                        20.0,
-                        Color32::from_rgba_unmultiplied(8, 8, 12, 240),
+                // Settings is a solid card, never glass: the dashboard behind
+                // is dimmed, and the card is an opaque dark surface with a
+                // soft accent wash, a hairline rim and a drop shadow, so the
+                // whole area reads as one clean sheet over any background.
+                let painter = ui.painter();
+                painter.rect_filled(screen, 0.0, Color32::from_black_alpha(150));
+                let radius = 24.0;
+                for (grow, alpha) in [(28.0, 10u8), (16.0, 18), (6.0, 34)] {
+                    painter.rect_filled(
+                        modal.expand(grow).translate(vec2(0.0, 10.0)),
+                        radius + grow,
+                        Color32::from_black_alpha(alpha),
                     );
                 }
-                theme::paint_card(modal_ui.painter(), modal, 20.0, &theme, false, false, 4, true);
-                let modal_border = if theme.panel_border_visible {
-                    theme.panel_border_width.max(0.0)
-                } else {
-                    0.0
-                };
-                let inner = modal.shrink2(vec2(22.0 + modal_border, 16.0 + modal_border));
+                let base = theme::lerp_color(Color32::from_rgb(12, 11, 18), theme.accent_a, 0.07);
+                painter.rect_filled(modal, radius, base);
+                theme::gradient_rect(
+                    painter,
+                    modal.shrink(1.0),
+                    radius - 1.0,
+                    theme::with_alpha(theme.accent_a, 46),
+                    Color32::TRANSPARENT,
+                    160.0,
+                );
+                theme::gradient_rect(
+                    painter,
+                    modal.shrink(1.0),
+                    radius - 1.0,
+                    Color32::TRANSPARENT,
+                    theme::with_alpha(theme.accent_b, 18),
+                    160.0,
+                );
+                painter.rect_stroke(
+                    modal,
+                    radius,
+                    Stroke::new(1.0, Color32::from_white_alpha(30)),
+                    egui::StrokeKind::Inside,
+                );
+                let modal_border = 0.0;
+                let inner = modal.shrink2(vec2(28.0 + modal_border, 22.0 + modal_border));
                 let mut child = modal_ui.new_child(
                     UiBuilder::new()
                         .max_rect(inner)
@@ -6360,16 +6781,17 @@ impl PlayerApp {
                 );
                 child.set_clip_rect(inner);
                 child.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                Self::style_settings_controls(&mut child, &theme);
 
                 child.label(
                     egui::RichText::new("SETTINGS")
-                        .size(11.0)
+                        .size(12.0)
                         .color(theme.muted())
                         .strong(),
                 );
                 let close_rect = Rect::from_center_size(
-                    pos2(inner.right() - 14.0, inner.top() + 14.0),
-                    vec2(24.0, 24.0),
+                    pos2(inner.right() - 16.0, inner.top() + 14.0),
+                    vec2(32.0, 32.0),
                 );
                 let close_response =
                     child.interact(close_rect, Id::unique("settings-close"), Sense::click());
@@ -6384,7 +6806,7 @@ impl PlayerApp {
                 ui::paint_glyph(
                     child.painter(),
                     close_rect.center(),
-                    12.0,
+                    24.0,
                     Glyph::Close,
                     theme.text(),
                 );
@@ -6467,7 +6889,27 @@ impl PlayerApp {
         }
     }
 
+    /// Appearance tab, laid out like the design: the look (glass, presets,
+    /// gradient) on the left; background and frame on the right. Narrow
+    /// windows stack the two.
     fn appearance_settings(&mut self, ui: &mut Ui, theme: &Theme) {
+        if ui.available_width() >= 640.0 {
+            ui.columns(2, |columns| {
+                let (left, right) = columns.split_at_mut(1);
+                left[0].spacing_mut().item_spacing = vec2(8.0, 8.0);
+                right[0].spacing_mut().item_spacing = vec2(8.0, 8.0);
+                self.appearance_look(&mut left[0], theme);
+                self.appearance_background(&mut right[0], theme);
+                self.appearance_frame(&mut right[0], theme);
+            });
+        } else {
+            self.appearance_look(ui, theme);
+            self.appearance_background(ui, theme);
+            self.appearance_frame(ui, theme);
+        }
+    }
+
+    fn appearance_look(&mut self, ui: &mut Ui, theme: &Theme) {
         Self::settings_heading(
             ui,
             theme,
@@ -6477,7 +6919,7 @@ impl PlayerApp {
         let mut glass_enabled = self.config.ui.liquid.enabled;
         let mut open_glass = false;
         ui.horizontal(|ui| {
-            if ui.checkbox(&mut glass_enabled, "Enable Liquid Glass mode").changed() {
+            if ui.add(ui::Toggle::new(&mut glass_enabled, "Enable Liquid Glass mode")).changed() {
                 self.config.ui.liquid.enabled = glass_enabled;
                 self.refresh_theme(ui.ctx());
                 self.save_config();
@@ -6573,15 +7015,56 @@ impl PlayerApp {
                     [12, 10, 26],
                 ),
             ] {
-                if ui::chip_button(
-                    ui,
+                // A swatch tile per preset: its own gradient, its name on a
+                // dark strip, and a white ring on the one in use.
+                let (tile, response) = ui.allocate_exact_size(vec2(92.0, 58.0), Sense::click());
+                let painter = ui.painter();
+                let radius = 12.0;
+                theme::gradient_rect(
+                    painter,
+                    tile,
+                    radius,
+                    Color32::from_rgb(a[0], a[1], a[2]),
+                    Color32::from_rgb(b[0], b[1], b[2]),
+                    angle,
+                );
+                let strip = Rect::from_min_max(pos2(tile.left(), tile.bottom() - 18.0), tile.max);
+                painter.rect_filled(
+                    strip,
+                    egui::CornerRadius {
+                        nw: 0,
+                        ne: 0,
+                        sw: radius as u8,
+                        se: radius as u8,
+                    },
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+                );
+                painter.text(
+                    pos2(strip.left() + 8.0, strip.center().y),
+                    Align2::LEFT_CENTER,
                     name,
-                    false,
-                    64.0,
-                    theme,
-                    GlassSlot::SettingsControl,
-                )
-                .clicked()
+                    FontId::proportional(9.5),
+                    Color32::WHITE,
+                );
+                let selected = self.config.ui.accent_a == a && self.config.ui.accent_b == b;
+                if selected || response.hovered() {
+                    painter.rect_stroke(
+                        tile,
+                        radius,
+                        Stroke::new(
+                            if selected { 2.0 } else { 1.0 },
+                            if selected {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_white_alpha(120)
+                            },
+                        ),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if response
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
                 {
                     preset = Some((a, b, angle, frame, bg));
                 }
@@ -6617,10 +7100,23 @@ impl PlayerApp {
                 self.refresh_theme(ui.ctx());
                 self.save_config();
             }
+            // Live preview of the two stops.
+            ui.add_space(8.0);
+            let (preview, _) = ui.allocate_exact_size(vec2(140.0, 18.0), Sense::hover());
+            let [ar, ag, ab] = self.config.ui.accent_a;
+            let [br, bg, bb] = self.config.ui.accent_b;
+            theme::gradient_rect(
+                ui.painter(),
+                preview,
+                9.0,
+                Color32::from_rgb(ar, ag, ab),
+                Color32::from_rgb(br, bg, bb),
+                0.0,
+            );
         });
         let mut angle = self.config.ui.angle;
         if ui
-            .add(egui::Slider::new(&mut angle, 0.0..=360.0).text("Angle"))
+            .add(ui::ValueSlider::new(&mut angle, 0.0..=360.0).text("Angle"))
             .changed()
         {
             self.config.ui.angle = angle;
@@ -6629,7 +7125,7 @@ impl PlayerApp {
         }
         let mut glass = self.config.ui.glass;
         if ui
-            .add(egui::Slider::new(&mut glass, 0.0..=1.0).text("Accent strength"))
+            .add(ui::ValueSlider::new(&mut glass, 0.0..=1.0).text("Accent strength"))
             .changed()
         {
             self.config.ui.glass = glass;
@@ -6638,7 +7134,7 @@ impl PlayerApp {
         }
         let mut glow = self.config.ui.glow;
         if ui
-            .add(egui::Slider::new(&mut glow, 0.0..=1.0).text("Glow"))
+            .add(ui::ValueSlider::new(&mut glow, 0.0..=1.0).text("Glow"))
             .changed()
         {
             self.config.ui.glow = glow;
@@ -6647,14 +7143,16 @@ impl PlayerApp {
         }
         let mut radius = self.config.ui.radius;
         if ui
-            .add(egui::Slider::new(&mut radius, 8.0..=42.0).text("Corner radius"))
+            .add(ui::ValueSlider::new(&mut radius, 8.0..=42.0).text("Corner radius"))
             .changed()
         {
             self.config.ui.radius = radius;
             self.refresh_theme(ui.ctx());
             self.save_config();
         }
+    }
 
+    fn appearance_frame(&mut self, ui: &mut Ui, theme: &Theme) {
         Self::settings_heading(
             ui,
             theme,
@@ -6662,16 +7160,16 @@ impl PlayerApp {
             "The frame colour fills the area near the screen edge. The inner dashboard keeps its own surface and hosts the photo.",
         );
         let mut frame_changed = ui
-            .checkbox(
+            .add(ui::Toggle::new(
                 &mut self.config.ui.frame_visible,
                 "Show the inner dashboard",
-            )
+            ))
             .changed();
         frame_changed |= ui
-            .checkbox(
+            .add(ui::Toggle::new(
                 &mut self.config.ui.frame_border_visible,
                 "Show the inner frame border",
-            )
+            ))
             .changed();
         ui.horizontal(|ui| {
             ui.label(
@@ -6685,7 +7183,7 @@ impl PlayerApp {
         });
         let mut frame_opacity = self.config.ui.frame_opacity;
         if ui
-            .add(egui::Slider::new(&mut frame_opacity, 0.0..=1.0).text("Outer frame opacity"))
+            .add(ui::ValueSlider::new(&mut frame_opacity, 0.0..=1.0).text("Outer frame opacity"))
             .changed()
         {
             self.config.ui.frame_opacity = frame_opacity;
@@ -6693,21 +7191,21 @@ impl PlayerApp {
         }
         let mut frame_border = self.config.ui.frame_border_width;
         if ui
-            .add(egui::Slider::new(&mut frame_border, 0.0..=6.0).text("Inner frame border width"))
+            .add(ui::ValueSlider::new(&mut frame_border, 0.0..=6.0).text("Inner frame border width"))
             .changed()
         {
             self.config.ui.frame_border_width = frame_border;
             frame_changed = true;
         }
         frame_changed |= ui
-            .checkbox(
+            .add(ui::Toggle::new(
                 &mut self.config.ui.panel_border_visible,
                 "Show component borders",
-            )
+            ))
             .changed();
         let mut panel_border = self.config.ui.panel_border_width;
         if ui
-            .add(egui::Slider::new(&mut panel_border, 0.0..=6.0).text("Component border width"))
+            .add(ui::ValueSlider::new(&mut panel_border, 0.0..=6.0).text("Component border width"))
             .changed()
         {
             self.config.ui.panel_border_width = panel_border;
@@ -6717,7 +7215,9 @@ impl PlayerApp {
             self.refresh_theme(ui.ctx());
             self.save_config();
         }
+    }
 
+    fn appearance_background(&mut self, ui: &mut Ui, theme: &Theme) {
         Self::settings_heading(
             ui,
             theme,
@@ -6738,35 +7238,88 @@ impl PlayerApp {
                 self.save_config();
             }
         });
+        // Preview tile on the left (the photo, or the background colour with
+        // a VIDEO badge), the choose/clear buttons stacked beside it.
+        let has_video = self.config.ui.background_video.is_some();
+        let has_photo = self.config.ui.background_image.is_some();
+        let mut clear_photo = false;
+        let mut clear_video = false;
         ui.horizontal(|ui| {
-            if ui::chip_button(
-                ui,
-                "CHOOSE PHOTO",
-                false,
-                112.0,
-                theme,
-                GlassSlot::SettingsControl,
-            )
-            .clicked()
-            {
-                self.choose_background();
+            let (tile, _) = ui.allocate_exact_size(vec2(168.0, 100.0), Sense::hover());
+            let [r, g, b] = self.config.ui.background_color;
+            theme::gradient_rect(
+                ui.painter(),
+                tile,
+                12.0,
+                theme::lerp_color(Color32::from_rgb(r, g, b), theme.accent_a, 0.22),
+                theme::lerp_color(Color32::from_rgb(r, g, b), theme.accent_b, 0.12),
+                theme.angle,
+            );
+            if let Some(texture) = &self.background_tex {
+                egui::Image::new(egui::load::SizedTexture::from_handle(texture))
+                    .corner_radius(12.0)
+                    .uv(theme::texture_uv(texture.size_vec2(), tile.size()))
+                    .paint_at(ui, tile);
             }
-            if ui::chip_button(
-                ui,
-                "CLEAR",
-                false,
-                60.0,
-                theme,
-                GlassSlot::SettingsControl,
-            )
-            .clicked()
-            {
-                self.config.ui.background_image = None;
-                self.background_loaded = None;
-                self.background_tex = None;
-                self.save_config();
-            }
+            ui.painter().rect_stroke(
+                tile,
+                12.0,
+                Stroke::new(1.0, Color32::from_white_alpha(30)),
+                egui::StrokeKind::Inside,
+            );
+            let badge = if has_video {
+                "VIDEO · LOOP"
+            } else if has_photo {
+                "PHOTO"
+            } else {
+                "COLOUR"
+            };
+            let font = FontId::proportional(9.0);
+            let galley = ui
+                .painter()
+                .layout_no_wrap(badge.to_string(), font, Color32::WHITE);
+            let chip = Rect::from_min_size(
+                tile.min + vec2(8.0, 8.0),
+                galley.size() + vec2(12.0, 6.0),
+            );
+            ui.painter()
+                .rect_filled(chip, 8.0, Color32::from_black_alpha(140));
+            ui.painter()
+                .galley(chip.min + vec2(6.0, 3.0), galley, Color32::WHITE);
+
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                let width = (ui.available_width()).clamp(96.0, 180.0);
+                if ui::chip_button(ui, "CHOOSE PHOTO", has_photo && !has_video, width, theme, GlassSlot::SettingsControl)
+                    .clicked()
+                {
+                    self.choose_background();
+                }
+                if ui::chip_button(ui, "CHOOSE VIDEO", has_video, width, theme, GlassSlot::SettingsControl)
+                    .clicked()
+                {
+                    self.choose_background_video();
+                }
+                if has_video {
+                    clear_video = ui::chip_button(ui, "REMOVE VIDEO", false, width, theme, GlassSlot::SettingsControl)
+                        .clicked();
+                } else if has_photo {
+                    clear_photo = ui::chip_button(ui, "REMOVE PHOTO", false, width, theme, GlassSlot::SettingsControl)
+                        .clicked();
+                }
+            });
         });
+        if clear_photo {
+            self.config.ui.background_image = None;
+            self.background_loaded = None;
+            self.background_tex = None;
+            self.save_config();
+        }
+        if clear_video {
+            self.config.ui.background_video = None;
+            self.video_error = None;
+            self.save_config();
+        }
         if self.config.ui.background_image.is_some() {
             ui.label(
                 egui::RichText::new(
@@ -6776,35 +7329,6 @@ impl PlayerApp {
                 .color(theme.faint()),
             );
         }
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            if ui::chip_button(
-                ui,
-                "CHOOSE VIDEO",
-                false,
-                112.0,
-                theme,
-                GlassSlot::SettingsControl,
-            )
-            .clicked()
-            {
-                self.choose_background_video();
-            }
-            if ui::chip_button(
-                ui,
-                "CLEAR",
-                false,
-                60.0,
-                theme,
-                GlassSlot::SettingsControl,
-            )
-            .clicked()
-            {
-                self.config.ui.background_video = None;
-                self.video_error = None;
-                self.save_config();
-            }
-        });
         if self.config.ui.background_video.is_some() {
             ui.label(
                 egui::RichText::new(
@@ -6844,17 +7368,9 @@ impl PlayerApp {
         ui.add(
             egui::Label::new(egui::RichText::new(label).size(10.0).color(theme.faint())).truncate(),
         );
-        if let Some(texture) = &self.background_tex {
-            let (thumb, _) =
-                ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::hover());
-            egui::Image::new(egui::load::SizedTexture::from_handle(texture))
-                .corner_radius(8.0)
-                .uv(theme::texture_uv(texture.size_vec2(), thumb.size()))
-                .paint_at(ui, thumb);
-        }
         let mut dim = self.config.ui.background_dim;
         if ui
-            .add(egui::Slider::new(&mut dim, 0.0..=1.0).text("Background dim"))
+            .add(ui::ValueSlider::new(&mut dim, 0.0..=1.0).text("Background dim"))
             .changed()
         {
             self.config.ui.background_dim = dim;
@@ -6863,7 +7379,7 @@ impl PlayerApp {
         }
         let mut blur = self.config.ui.background_blur;
         if ui
-            .add(egui::Slider::new(&mut blur, 0.0..=1.0).text("Background blur"))
+            .add(ui::ValueSlider::new(&mut blur, 0.0..=1.0).text("Background blur"))
             .changed()
         {
             self.config.ui.background_blur = blur;
@@ -6920,7 +7436,7 @@ impl PlayerApp {
             false,
             false,
             5,
-            true,
+            false,
         );
         let inner = preview.shrink2(vec2(16.0, 14.0));
         theme::gradient_rect(
@@ -6979,7 +7495,7 @@ impl PlayerApp {
             "All knobs from liquid-rust's Material, Tone, Shadow and Appearance models. Values resolve exactly like the library: size adaptation, the iOS 27 transparency slider, Reduce Transparency and Increase Contrast.",
         );
         changed |= ui
-            .checkbox(&mut glass.enabled, "Enable Liquid Glass mode")
+            .add(ui::Toggle::new(&mut glass.enabled, "Enable Liquid Glass mode"))
             .changed();
 
         ui.horizontal_wrapped(|ui| {
@@ -7032,7 +7548,6 @@ impl PlayerApp {
                 glass_check(ui, "Lists and cards", &mut glass.targets.lists, &mut changed);
                 glass_check(ui, "Slider balls only", &mut glass.targets.sliders, &mut changed);
                 glass_check(ui, "Panels and modals", &mut glass.targets.panels, &mut changed);
-                glass_check(ui, "Settings controls", &mut glass.targets.settings_controls, &mut changed);
                 glass_check(ui, "Setup screen", &mut glass.targets.setup, &mut changed);
             });
 
@@ -7172,18 +7687,11 @@ impl PlayerApp {
     }
 
     fn layout_settings(&mut self, ui: &mut Ui, theme: &Theme, action: &mut Option<SettingsAction>) {
-        ui.label(
-            egui::RichText::new("Components")
-                .size(11.0)
-                .color(theme.muted())
-                .strong(),
-        );
-        ui.label(
-            egui::RichText::new(
-                "Drag a component and it follows your pointer smoothly, sliding around its siblings and gliding onto the 8 px grid when you let go. Components never overlap or come closer than the spacing below. The red corner buttons hide a panel; the top-left + brings hidden ones back.",
-            )
-            .size(10.5)
-            .color(theme.faint()),
+        Self::settings_heading(
+            ui,
+            theme,
+            "COMPONENTS",
+            "Drag a component and it follows your pointer smoothly, sliding around its siblings and gliding onto the 8 px grid when you let go. Components never overlap or come closer than the spacing below. The red corner buttons hide a panel; the top-left + brings hidden ones back.",
         );
         ui.add_space(4.0);
 
@@ -7205,26 +7713,14 @@ impl PlayerApp {
                 theme.faint(),
             );
             let toggle =
-                Rect::from_center_size(pos2(row.right() - 20.0, row.center().y), vec2(34.0, 18.0));
+                Rect::from_center_size(pos2(row.right() - 20.0, row.center().y), vec2(36.0, 20.0));
             let response = ui.interact(
                 toggle,
                 Id::unique(("panel-toggle", kind.index())),
                 Sense::click(),
             );
-            let t = if panel.visible { 1.0 } else { 0.0 };
-            let knob_x = toggle.left() + 8.0 + (toggle.width() - 16.0) * t;
-            theme::paint_pill(
-                ui.painter(),
-                toggle,
-                theme,
-                response.hovered(),
-                false,
-                panel.visible,
-                false,
-                GlassSlot::SettingsControl,
-            );
-            ui.painter()
-                .circle_filled(pos2(knob_x, toggle.center().y), 6.0, theme.text());
+            let t = ui.ctx().animate_bool(response.id, panel.visible);
+            ui::paint_switch(ui.painter(), toggle, t, response.hovered(), theme.accent_a);
             if response.clicked() {
                 panel.visible = !panel.visible;
                 self.save_config();
@@ -7232,27 +7728,40 @@ impl PlayerApp {
         }
 
         ui.add_space(8.0);
-        ui.label(
-            egui::RichText::new("Component spacing")
-                .size(11.0)
-                .color(theme.muted())
-                .strong(),
-        );
-        ui.label(
-            egui::RichText::new(
-                "The minimum distance kept between components. While you drag or resize, a component stops this far from its neighbours instead of covering them.",
-            )
-            .size(10.5)
-            .color(theme.faint()),
+        Self::settings_heading(
+            ui,
+            theme,
+            "COMPONENT SPACING",
+            "The minimum distance kept between components. While you drag or resize, a component stops this far from its neighbours instead of covering them.",
         );
         let mut gap = self.config.ui.component_gap;
         if ui
-            .add(egui::Slider::new(&mut gap, 0.0..=60.0).text("minimum gap (px)"))
+            .add(ui::ValueSlider::new(&mut gap, 0.0..=60.0).text("minimum gap (px)"))
             .changed()
         {
             self.config.ui.component_gap = gap;
             self.save_config();
         }
+
+        ui.add_space(8.0);
+        Self::settings_heading(
+            ui,
+            theme,
+            "PLAYER ARTWORK",
+            "FULL COVER fills the player with the song's artwork. SIDE COVER shows a square cover beside the title, artist and album, on the player's own surface.",
+        );
+        ui.horizontal(|ui| {
+            for layout in [PlayerLayout::Backdrop, PlayerLayout::SideCover] {
+                let selected = self.config.ui.player_layout == layout;
+                if ui::chip_button(ui, layout.label(), selected, 104.0, theme, GlassSlot::SettingsControl)
+                    .clicked()
+                    && !selected
+                {
+                    self.config.ui.player_layout = layout;
+                    self.save_config();
+                }
+            }
+        });
 
         ui.add_space(8.0);
         Self::settings_heading(
@@ -7410,11 +7919,11 @@ impl PlayerApp {
         theme: &Theme,
         action: &mut Option<SettingsAction>,
     ) {
-        ui.label(
-            egui::RichText::new("Music folder")
-                .size(11.0)
-                .color(theme.muted())
-                .strong(),
+        Self::settings_heading(
+            ui,
+            theme,
+            "MUSIC FOLDER",
+            "Every subfolder becomes a playlist; downloads land here too.",
         );
         let (path_rect, _) =
             ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
@@ -7438,11 +7947,11 @@ impl PlayerApp {
             ui::ellipsize(
                 ui.painter(),
                 &self.library_root.display().to_string(),
-                &FontId::monospace(10.5),
+                &FontId::proportional(12.5),
                 theme.text(),
                 path_rect.width() - 20.0,
             ),
-            FontId::monospace(10.5),
+            FontId::proportional(12.5),
             theme.text(),
         );
         ui.add_space(4.0);
@@ -7496,12 +8005,7 @@ impl PlayerApp {
     }
 
     fn download_settings(&mut self, ui: &mut Ui, theme: &Theme) {
-        ui.label(
-            egui::RichText::new("Download quality")
-                .size(11.0)
-                .color(theme.muted())
-                .strong(),
-        );
+        Self::settings_heading(ui, theme, "DOWNLOAD QUALITY", "MP3 bitrate for new downloads.");
         ui.horizontal_wrapped(|ui| {
             for quality in [128u16, 192, 256, 320] {
                 let active = self.manager.settings.quality == quality;
@@ -7520,12 +8024,7 @@ impl PlayerApp {
             }
         });
         ui.add_space(6.0);
-        ui.label(
-            egui::RichText::new("Downloads at once")
-                .size(11.0)
-                .color(theme.muted())
-                .strong(),
-        );
+        Self::settings_heading(ui, theme, "DOWNLOADS AT ONCE", "How many songs download in parallel.");
         ui.horizontal_wrapped(|ui| {
             for parallel in [1usize, 2, 3, 4, 6] {
                 let active = self.manager.settings.parallel == parallel;
@@ -7543,7 +8042,12 @@ impl PlayerApp {
                 }
             }
         });
-        ui.add_space(8.0);
+        Self::settings_heading(
+            ui,
+            theme,
+            "DOWNLOAD TOOLS",
+            "yt-dlp, spotDL and ffmpeg, plus the measured KEMAR head profiles.",
+        );
         let tools_dir = download::tools_dir();
         let tools_ready = deps::tools_ready();
         let hrtf_ready = deps::hrtf_ready();
@@ -7681,6 +8185,65 @@ impl PlayerApp {
         self.manager.kill_all_now();
     }
 
+    /// What the tray icon and its mini player show: the current song and
+    /// the playback state.
+    pub fn now_playing(&self) -> NowPlaying {
+        let track = self.track();
+        NowPlaying {
+            index: self.current,
+            title: track
+                .map(|track| track.title.clone())
+                .unwrap_or_else(|| "Nothing playing".to_string()),
+            artist: track
+                .map(|track| track.artist.clone())
+                .unwrap_or_else(|| "Pick a track from your library".to_string()),
+            album: track.map(|track| track.album.clone()).unwrap_or_default(),
+            playing: self.is_playing(),
+            shuffle: self.shuffle,
+            repeat: match self.repeat {
+                Repeat::Off => RepeatMode::Off,
+                Repeat::All => RepeatMode::All,
+                Repeat::One => RepeatMode::One,
+            },
+            position: self.position(),
+            duration: self.duration(),
+            volume: if self.muted { 0.0 } else { self.volume },
+        }
+    }
+
+    /// The current colours, for windows drawn outside the dashboard.
+    pub fn theme(&self) -> Theme {
+        self.theme
+    }
+
+    /// The current song's small cover (RGBA), for the tray mini player.
+    pub fn now_playing_cover(&self) -> Option<&library::CoverAsset> {
+        self.track().and_then(|track| track.thumb.as_ref())
+    }
+
+    /// Playback commands from outside the main window (tray menu and mini
+    /// player).
+    pub fn remote(&mut self, command: RemoteCommand) {
+        match command {
+            RemoteCommand::TogglePlay => self.toggle_play(),
+            RemoteCommand::Next => self.advance(1, false),
+            RemoteCommand::Previous => self.previous(),
+            RemoteCommand::ToggleShuffle => self.shuffle = !self.shuffle,
+            RemoteCommand::CycleRepeat => {
+                self.repeat = match self.repeat {
+                    Repeat::Off => Repeat::All,
+                    Repeat::All => Repeat::One,
+                    Repeat::One => Repeat::Off,
+                };
+            }
+            RemoteCommand::Seek(fraction) => self.seek_to(fraction.clamp(0.0, 1.0)),
+            RemoteCommand::SetVolume(volume) => {
+                self.set_volume(volume.clamp(0.0, 1.0));
+                self.save_config();
+            }
+        }
+    }
+
     pub fn update_logic(&mut self, ctx: &egui::Context) {
         if ctx.input(|input| input.viewport().close_requested()) {
             self.save_config();
@@ -7719,35 +8282,56 @@ impl PlayerApp {
         }
     }
 
-    fn layout_rects(rect: Rect) -> (Rect, Rect) {
-        let bar_height = (rect.height() * 0.095).clamp(66.0, 78.0);
+    /// Height of the top bar. In the rounded frameless window it is twice
+    /// the corner radius, so the corner buttons can sit on the corner's
+    /// centre (concentric with the window edge).
+    fn top_bar_height(&self, rect: Rect) -> f32 {
+        let corner = self.window_corner_radius();
+        if self.custom_frame && corner > 0.0 {
+            (corner * 2.0).clamp(56.0, 110.0)
+        } else {
+            (rect.height() * 0.095).clamp(66.0, 78.0)
+        }
+    }
+
+    fn layout_rects(&self, rect: Rect) -> (Rect, Rect) {
+        let bar_height = self.top_bar_height(rect);
         let top = Rect::from_min_size(rect.min, vec2(rect.width(), bar_height));
-        let margin = (rect.width() * 0.012).clamp(12.0, 20.0);
+        // The dashboard sits FRAME_GAP in from the window edge, so its corners
+        // run parallel to the rounded window corners.
+        let margin = FRAME_GAP;
         let frame_rect = Rect::from_min_max(
-            pos2(rect.left() + margin, rect.top() + bar_height + 8.0),
+            pos2(rect.left() + margin, rect.top() + bar_height),
             pos2(rect.right() - margin, rect.bottom() - margin),
         );
         (top, frame_rect)
     }
 
+    /// Corner radius of the frameless window, in points: the panel radius
+    /// plus one gap for the dashboard plus one for the window edge, so the
+    /// three rounded outlines are concentric. Square when maximized.
+    pub fn window_corner_radius(&self) -> f32 {
+        if self.window_maximized {
+            0.0
+        } else {
+            self.theme.radius + 2.0 * FRAME_GAP
+        }
+    }
+
     fn dashboard_content(frame: Rect) -> Rect {
-        let pad_x = (frame.width() * 0.024).clamp(14.0, 30.0);
-        let pad_y = (frame.height() * 0.047).clamp(14.0, 30.0);
+        // Panels sit FRAME_GAP in from the dashboard edge (concentric corners).
+        let pad_x = FRAME_GAP;
+        let pad_y = FRAME_GAP;
         Rect::from_min_max(
             pos2(frame.left() + pad_x, frame.top() + pad_y),
             pos2(frame.right() - pad_x, frame.bottom() - pad_y),
         )
     }
 
-    fn paint_player_art(&self, painter: &egui::Painter, rect: Rect, theme: &Theme) {
-        let border_inset = if theme.panel_border_visible {
-            theme.panel_border_width.max(0.0)
-        } else {
-            0.0
-        };
-        let art = rect.shrink(border_inset);
-        let art_radius = (theme.radius - border_inset).max(0.0);
-        let texture = if let Some(index) = self.current {
+    /// Artwork of the current song (full size once decoded, the thumbnail
+    /// until then), or the active playlist's cover when nothing is loaded.
+    fn player_art_texture(&self) -> Option<TextureHandle> {
+        if let Some(index) = self.current {
             self.hero_tex
                 .as_ref()
                 .filter(|(hero_index, _)| *hero_index == index)
@@ -7762,7 +8346,33 @@ impl PlayerApp {
             self.playlist_texture(name).cloned()
         } else {
             None
+        }
+    }
+
+    /// Square cover of the side-cover player layout.
+    fn paint_player_cover(&self, painter: &egui::Painter, rect: Rect, theme: &Theme) {
+        let radius = (theme.radius * 0.6).clamp(8.0, 18.0);
+        match self.player_art_texture() {
+            Some(texture) => theme::textured_rounded_rect(
+                painter,
+                rect,
+                radius,
+                &texture,
+                theme::texture_uv(texture.size_vec2(), rect.size()),
+            ),
+            None => ui::placeholder_cover(painter, rect, radius, theme),
+        }
+    }
+
+    fn paint_player_art(&self, painter: &egui::Painter, rect: Rect, theme: &Theme) {
+        let border_inset = if theme.panel_border_visible {
+            theme.panel_border_width.max(0.0)
+        } else {
+            0.0
         };
+        let art = rect.shrink(border_inset);
+        let art_radius = (theme.radius - border_inset).max(0.0);
+        let texture = self.player_art_texture();
 
         if let Some(texture) = &texture {
             theme::textured_rounded_rect(
@@ -7807,7 +8417,7 @@ impl PlayerApp {
         theme::paint_backdrop(ui.painter(), rect, &theme, time);
 
         if self.view == View::Dashboard {
-            let (_, frame_rect) = Self::layout_rects(rect);
+            let (_, frame_rect) = self.layout_rects(rect);
             theme::paint_dashboard_frame(
                 ui.painter(),
                 frame_rect,
@@ -7852,7 +8462,6 @@ impl PlayerApp {
         let real_capable = theme.real_glass;
         self.theme.foreground_only = true;
 
-        self.advance_layout_anim(ctx);
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(Color32::TRANSPARENT))
@@ -7867,7 +8476,7 @@ impl PlayerApp {
                     return;
                 }
 
-                let (top, frame_rect) = Self::layout_rects(rect);
+                let (top, frame_rect) = self.layout_rects(rect);
 
                 if real_capable {
                     // Glass stays active with a video background too; the
@@ -7938,14 +8547,48 @@ impl PlayerApp {
             });
 
         self.theme.foreground_only = false;
+
+        if self.custom_frame && !self.window_maximized {
+            self.window_resize_edges(ui.ctx());
+        }
+    }
+
+    /// Thin grab bands along the edges and corners of the frameless window:
+    /// they show a resize cursor and start a system resize when dragged.
+    /// Each band is its own small top-most area, so nothing else is blocked.
+    fn window_resize_edges(&mut self, ctx: &egui::Context) {
+        let screen = ctx.content_rect();
+        let band = 6.0;
+        let corner = 16.0;
+        let (l, r, t, b) = (screen.left(), screen.right(), screen.top(), screen.bottom());
+        let zones = [
+            (WindowEdge::North, Rect::from_min_max(pos2(l + corner, t), pos2(r - corner, t + band)), egui::CursorIcon::ResizeVertical),
+            (WindowEdge::South, Rect::from_min_max(pos2(l + corner, b - band), pos2(r - corner, b)), egui::CursorIcon::ResizeVertical),
+            (WindowEdge::West, Rect::from_min_max(pos2(l, t + corner), pos2(l + band, b - corner)), egui::CursorIcon::ResizeHorizontal),
+            (WindowEdge::East, Rect::from_min_max(pos2(r - band, t + corner), pos2(r, b - corner)), egui::CursorIcon::ResizeHorizontal),
+            (WindowEdge::NorthWest, Rect::from_min_max(pos2(l, t), pos2(l + corner, t + corner)), egui::CursorIcon::ResizeNwSe),
+            (WindowEdge::SouthEast, Rect::from_min_max(pos2(r - corner, b - corner), pos2(r, b)), egui::CursorIcon::ResizeNwSe),
+            (WindowEdge::NorthEast, Rect::from_min_max(pos2(r - corner, t), pos2(r, t + corner)), egui::CursorIcon::ResizeNeSw),
+            (WindowEdge::SouthWest, Rect::from_min_max(pos2(l, b - corner), pos2(l + corner, b)), egui::CursorIcon::ResizeNeSw),
+        ];
+        for (edge, zone, cursor) in zones {
+            egui::Area::new(Id::unique(("window-resize", edge as u8)))
+                .order(egui::Order::Tooltip)
+                .fixed_pos(zone.min)
+                .constrain(false)
+                .show(ctx, |ui| {
+                    let (_, response) = ui.allocate_exact_size(zone.size(), Sense::drag());
+                    if response.hovered() || response.dragged() {
+                        ctx.set_cursor_icon(cursor);
+                    }
+                    if response.drag_started() {
+                        self.window_request = Some(WindowRequest::Resize(edge));
+                    }
+                });
+        }
     }
 }
 
-const LAYOUT_SAFE_PAD: f32 = 6.0;
-/// How close an edge must come to a snap target before it magnetizes. Kept
-/// small so landing feels gentle instead of sticky.
-const LAYOUT_SNAP: f32 = 4.0;
-const LAYOUT_GRID: f32 = 8.0;
 
 fn glass_slider(
     ui: &mut Ui,
@@ -7955,7 +8598,7 @@ fn glass_slider(
     changed: &mut bool,
 ) {
     if ui
-        .add(egui::Slider::new(value, range).text(label))
+        .add(ui::ValueSlider::new(value, range).text(label))
         .changed()
     {
         *changed = true;
@@ -7963,139 +8606,83 @@ fn glass_slider(
 }
 
 fn glass_check(ui: &mut Ui, label: &str, value: &mut bool, changed: &mut bool) {
-    if ui.checkbox(value, label).changed() {
+    if ui.add(ui::Toggle::new(value, label)).changed() {
         *changed = true;
     }
 }
+/* ---------- dashboard grid ---------- */
 
-/// Positions a dropped component may snap to: the frame edges, the centre and
-/// the sides of its siblings, always kept `gap` apart.
-fn layout_snap_targets(
-    others: &[Rect],
-    content: Rect,
-    gap: f32,
-    size: Vec2,
-) -> (Vec<f32>, Vec<f32>) {
-    let safe = content.shrink(LAYOUT_SAFE_PAD);
-    let mut x = vec![
-        safe.left(),
-        safe.center().x - size.x * 0.5,
-        safe.right() - size.x,
-    ];
-    let mut y = vec![
-        safe.top(),
-        safe.center().y - size.y * 0.5,
-        safe.bottom() - size.y,
-    ];
-    for other in others {
-        x.extend([other.left() - gap, other.right() + gap]);
-        y.extend([other.top() - gap, other.bottom() + gap]);
-    }
-    (x, y)
+/// The dashboard is a grid of this many columns and rows. Components cover
+/// whole cells; the gutters between cells are the component spacing, so a
+/// larger spacing widens every gap at once and the layout follows it live.
+const GRID_COLS: i32 = 24;
+const GRID_ROWS: i32 = 12;
+/// Smallest component, in cells.
+const GRID_MIN_COLS: i32 = 3;
+const GRID_MIN_ROWS: i32 = 2;
+
+/// A component's place on the dashboard grid, in whole cells.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Cells {
+    col: i32,
+    row: i32,
+    cols: i32,
+    rows: i32,
 }
 
-/// Edges a resized component may snap its bottom-right corner to.
-fn layout_resize_targets(others: &[Rect], content: Rect, gap: f32) -> (Vec<f32>, Vec<f32>) {
-    let safe = content.shrink(LAYOUT_SAFE_PAD);
-    let mut x = vec![safe.right()];
-    let mut y = vec![safe.bottom()];
-    for other in others {
-        x.push(other.left() - gap);
-        y.push(other.top() - gap);
+impl Cells {
+    /// The cells a stored panel covers (its fractions rounded to the grid).
+    fn of(panel: &config::PanelRect) -> Self {
+        let cols = ((panel.w * GRID_COLS as f32).round() as i32).clamp(GRID_MIN_COLS, GRID_COLS);
+        let rows = ((panel.h * GRID_ROWS as f32).round() as i32).clamp(GRID_MIN_ROWS, GRID_ROWS);
+        let col = ((panel.x * GRID_COLS as f32).round() as i32).clamp(0, GRID_COLS - cols);
+        let row = ((panel.y * GRID_ROWS as f32).round() as i32).clamp(0, GRID_ROWS - rows);
+        Self { col, row, cols, rows }
     }
-    (x, y)
+
+    /// Writes the cells back as exact grid fractions.
+    fn store(self, panel: &mut config::PanelRect) {
+        panel.x = self.col as f32 / GRID_COLS as f32;
+        panel.y = self.row as f32 / GRID_ROWS as f32;
+        panel.w = self.cols as f32 / GRID_COLS as f32;
+        panel.h = self.rows as f32 / GRID_ROWS as f32;
+    }
+
+    fn overlaps(self, other: Cells) -> bool {
+        self.col < other.col + other.cols
+            && other.col < self.col + self.cols
+            && self.row < other.row + other.rows
+            && other.row < self.row + self.rows
+    }
+
+    /// On-screen rectangle. Columns and rows step by an equal pitch, and a
+    /// component is its cells minus one spacing, so neighbours sit exactly
+    /// one spacing apart while the outer edges stay flush with the content.
+    /// The spacing only exists between components, so the layout always
+    /// fits, however small the window or large the spacing.
+    fn rect(self, content: Rect, gap: f32) -> Rect {
+        let (pitch_x, pitch_y, gap_x, gap_y) = grid_pitch(content, gap);
+        let left = content.left() + self.col as f32 * pitch_x;
+        let top = content.top() + self.row as f32 * pitch_y;
+        Rect::from_min_size(
+            pos2(left, top),
+            vec2(
+                (self.cols as f32 * pitch_x - gap_x).max(1.0),
+                (self.rows as f32 * pitch_y - gap_y).max(1.0),
+            ),
+        )
+    }
 }
 
-/// Snaps to the closest target when one is within range, otherwise rounds to
-/// the layout grid.
-fn snap_or_grid(value: f32, targets: &[f32]) -> f32 {
-    let mut best = None;
-    let mut best_delta = LAYOUT_SNAP;
-    for &target in targets {
-        let delta = (target - value).abs();
-        if delta <= best_delta {
-            best = Some(target);
-            best_delta = delta;
-        }
-    }
-    best.unwrap_or((value / LAYOUT_GRID).round() * LAYOUT_GRID)
-}
-
-/// Returns the guide line position when an edge sits close to a snap target.
-fn near_alignment(value: f32, targets: &[f32]) -> Option<f32> {
-    targets
-        .iter()
-        .copied()
-        .find(|target| (target - value).abs() <= 1.5)
-}
-
-/// Pushes `rect` out of every sibling (kept `gap` away) and back inside the
-/// content area. The push always takes the shortest exit, so a dragged
-/// component slides around its neighbours instead of covering them.
-fn resolve_layout_rect(mut rect: Rect, others: &[Rect], gap: f32, bounds: Rect) -> Rect {
-    for _ in 0..4 {
-        let mut moved = false;
-        for other in others {
-            let zone = other.expand(gap);
-            let overlap_x = rect.left() < zone.right() && rect.right() > zone.left();
-            let overlap_y = rect.top() < zone.bottom() && rect.bottom() > zone.top();
-            if !overlap_x || !overlap_y {
-                continue;
-            }
-            let exit_right = zone.right() - rect.left();
-            let exit_left = rect.right() - zone.left();
-            let exit_down = zone.bottom() - rect.top();
-            let exit_up = rect.bottom() - zone.top();
-            let push_x = if exit_right <= exit_left {
-                exit_right
-            } else {
-                -exit_left
-            };
-            let push_y = if exit_down <= exit_up {
-                exit_down
-            } else {
-                -exit_up
-            };
-            if push_x.abs() <= push_y.abs() {
-                rect = rect.translate(vec2(push_x, 0.0));
-            } else {
-                rect = rect.translate(vec2(0.0, push_y));
-            }
-            moved = true;
-        }
-        if !moved {
-            break;
-        }
-    }
-    let max_x = (bounds.right() - rect.width()).max(bounds.left());
-    let max_y = (bounds.bottom() - rect.height()).max(bounds.top());
-    Rect::from_min_size(
-        pos2(
-            rect.left().clamp(bounds.left(), max_x),
-            rect.top().clamp(bounds.top(), max_y),
-        ),
-        rect.size(),
-    )
-}
-
-/// Clamps a resized component (anchored at its top-left) so the bottom-right
-/// corner never crosses into a sibling or out of the content area.
-fn clamp_layout_resize(rect: Rect, others: &[Rect], gap: f32, bounds: Rect) -> Rect {
-    let safe = bounds.shrink(LAYOUT_SAFE_PAD);
-    let mut right = rect.right().min(safe.right()).max(rect.left());
-    let mut bottom = rect.bottom().min(safe.bottom()).max(rect.top());
-    for other in others {
-        let zone = other.expand(gap);
-        let overlaps_y = rect.top() < zone.bottom() && rect.bottom() > zone.top();
-        let overlaps_x = rect.left() < zone.right() && rect.right() > zone.left();
-        if overlaps_y && zone.left() > rect.left() {
-            right = right.min(zone.left());
-        }
-        if overlaps_x && zone.top() > rect.top() {
-            bottom = bottom.min(zone.top());
-        }
-    }
-    Rect::from_min_max(rect.min, pos2(right, bottom))
+/// Column and row pitch for this content area, and the spacing actually
+/// used. The spacing is capped at one pitch, so even the smallest component
+/// (GRID_MIN_COLS x GRID_MIN_ROWS cells) keeps a real width and height.
+fn grid_pitch(content: Rect, gap: f32) -> (f32, f32, f32, f32) {
+    let gap_x = gap.min(content.width() / GRID_COLS as f32);
+    let gap_y = gap.min(content.height() / GRID_ROWS as f32);
+    let pitch_x = (content.width() + gap_x) / GRID_COLS as f32;
+    let pitch_y = (content.height() + gap_y) / GRID_ROWS as f32;
+    (pitch_x, pitch_y, gap_x, gap_y)
 }
 
 fn format_duration(seconds: f32) -> String {    if !seconds.is_finite() || seconds < 0.0 {
@@ -8334,7 +8921,9 @@ mod glass_click_tests {
 
         assert!(app.settings_open, "settings button did not receive the click");
 
-        let close = pos2(955.0, 78.0);
+        // Centre of the settings close button: the 940-wide card is centred
+        // in the window and its close sits 16 px in from the padded corner.
+        let close = pos2(1016.0, 89.0);
         let close_frames = [
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -8916,5 +9505,71 @@ mod playlist_feature_tests {
         assert_eq!(app.manager.jobs()[0].detail, "Queued → Mix");
         // The playlist folder gets created up front by the preflight.
         assert!(root.join("Mix").is_dir());
+    }
+}
+#[cfg(test)]
+mod dashboard_grid_tests {
+    use super::*;
+
+    fn default_cells() -> Vec<Cells> {
+        let ui = UiConfig::default();
+        PANEL_KINDS
+            .iter()
+            .filter(|kind| ui.panels[kind.index()].visible)
+            .map(|kind| Cells::of(&ui.panels[kind.index()]))
+            .collect()
+    }
+
+    #[test]
+    fn default_layout_tiles_the_whole_grid_without_overlaps() {
+        let cells = default_cells();
+        let covered: i32 = cells.iter().map(|cell| cell.cols * cell.rows).sum();
+        assert_eq!(covered, GRID_COLS * GRID_ROWS, "visible components must fill every cell");
+        for (i, a) in cells.iter().enumerate() {
+            for b in cells.iter().skip(i + 1) {
+                assert!(!a.overlaps(*b), "{a:?} overlaps {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn neighbours_are_exactly_one_spacing_apart_at_any_spacing() {
+        let content = Rect::from_min_size(pos2(10.0, 80.0), vec2(1140.0, 660.0));
+        let song_list = Cells { col: 0, row: 0, cols: 5, rows: 7 };
+        let player = Cells { col: 5, row: 0, cols: 12, rows: 7 };
+        for gap in [0.0, 10.0, 24.0, 40.0] {
+            let left = song_list.rect(content, gap);
+            let right = player.rect(content, gap);
+            assert!((right.left() - left.right() - gap).abs() < 0.01, "gap {gap}");
+            // The grid always reaches the content edges exactly.
+            let full = Cells { col: 0, row: 0, cols: GRID_COLS, rows: GRID_ROWS }.rect(content, gap);
+            assert!((full.left() - content.left()).abs() < 0.01);
+            assert!((full.right() - content.right()).abs() < 0.01);
+            assert!((full.bottom() - content.bottom()).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn small_window_with_wide_spacing_keeps_everything_inside() {
+        // The minimum 900 x 560 window leaves about 860 x 450 for panels.
+        let content = Rect::from_min_size(pos2(20.0, 82.0), vec2(860.0, 450.0));
+        let ui = UiConfig::default();
+        for gap in [10.0, 40.0, 80.0] {
+            for kind in PANEL_KINDS {
+                let rect = Cells::of(&ui.panels[kind.index()]).rect(content, gap);
+                assert!(rect.left() >= content.left() - 0.01, "{kind:?} gap {gap}");
+                assert!(rect.right() <= content.right() + 0.01, "{kind:?} gap {gap}");
+                assert!(rect.bottom() <= content.bottom() + 0.01, "{kind:?} gap {gap}");
+                assert!(rect.width() > 20.0 && rect.height() > 20.0, "{kind:?} gap {gap}");
+            }
+        }
+    }
+
+    #[test]
+    fn stored_cells_round_trip_through_the_saved_fractions() {
+        let mut panel = config::PanelRect::new(0.0, 0.0, 0.1, 0.1);
+        let cells = Cells { col: 7, row: 3, cols: 9, rows: 4 };
+        cells.store(&mut panel);
+        assert_eq!(Cells::of(&panel), cells);
     }
 }

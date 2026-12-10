@@ -28,10 +28,19 @@ It is a portable Windows app with no account, no cloud library and no installer.
   panning, and use the built-in listening tests. The ON/OFF chip in its header
   switches the whole renderer; while it is off — or while the component is not on
   the dashboard — playback stays untouched stereo.
+- **Control it from the tray** — the BR1 logo sits next to the clock. Left
+  click opens a mini player (cover, seek bar, transport, volume); right click
+  opens a quick menu (play/pause, next, previous, shuffle, repeat, show, quit);
+  double click brings the window back.
 - **Make it yours** — eight theme presets, a custom gradient and frame, your own
   photo or looping video background with independent DIM and BLUR controls,
-  optional Liquid Glass surfaces, and draggable/resizable dashboard panels.
-  Add, remove and arrange the components from the `+` menu.
+  and optional Liquid Glass surfaces. Components snap to a dashboard grid whose
+  gutters follow the spacing setting, so changing the spacing reflows the whole
+  layout at once. Add, remove and arrange the components from the `+` menu.
+- **A clean window** — a frameless window with rounded corners that follow the
+  dashboard and the panels inside it, its own minimize/maximize/close controls
+  next to the settings gear, and a player that shows the cover beside the song
+  (or across the whole player, if you prefer).
 - **Keep it local** — your music, settings and playback stay on your computer.
   No account and no cloud library.
 
@@ -53,9 +62,9 @@ It is a portable Windows app with no account, no cloud library and no installer.
 
 ![Royal dashboard with Liquid Glass](screenshots/04-royal-dashboard.png)
 
-### Neon — every component with Liquid Glass
+### Neon — full-cover player
 
-![Neon dashboard with Liquid Glass](screenshots/05-neon-dashboard.png)
+![Neon dashboard with the full-cover player](screenshots/05-neon-full-cover.png)
 
 ### Neon — appearance settings
 
@@ -74,8 +83,14 @@ Download missing files** and it will fetch only what is missing.
 
 ## Good to know
 
+- The screenshots use a demo library of made-up songs.
 - The player works offline; an internet connection is only needed for downloads
   and the first-run setup.
+- Windows 11 puts new tray icons behind the **^** arrow next to the clock. Drag
+  the BR1 logo onto the taskbar, or turn it on under Settings → Personalization
+  → Taskbar → Other system tray icons, to keep it visible.
+- The release is not code-signed yet, so Windows SmartScreen or Defender may
+  warn about it. The full source is in this repository.
 - Downloads are saved under your chosen music folder. Playlist downloads get
   their own subfolder and cover.
 - Only download music you have the rights to. You are responsible for following

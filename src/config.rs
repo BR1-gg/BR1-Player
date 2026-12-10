@@ -10,6 +10,10 @@ pub const SPATIAL_PANEL: usize = 6;
 /// Index of the equalizer panel in [`UiConfig::panels`].
 pub const EQUALIZER_PANEL: usize = 4;
 pub const EQ_BANDS: usize = 10;
+/// Version of the dashboard design. A config saved by an older design gets
+/// the current look and arrangement once on load (see
+/// [`UiConfig::apply_design_defaults`]); everything else it stored is kept.
+pub const UI_DESIGN: u32 = 5;
 
 /// How the current playlist's song list is ordered.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -56,6 +60,40 @@ impl TrackSort {
             Self::Oldest => "OLDEST",
             Self::Title => "TITLE",
             Self::MostUsed => "MOST USED",
+        }
+    }
+}
+
+/// How the player component shows the song's artwork.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlayerLayout {
+    /// The cover fills the whole component, with the song text over it.
+    Backdrop,
+    /// A square cover beside the song details, on the component's own surface.
+    #[default]
+    SideCover,
+}
+
+impl PlayerLayout {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Backdrop => "backdrop",
+            Self::SideCover => "side_cover",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "backdrop" => Some(Self::Backdrop),
+            "side_cover" => Some(Self::SideCover),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Backdrop => "FULL COVER",
+            Self::SideCover => "SIDE COVER",
         }
     }
 }
@@ -490,68 +528,96 @@ pub struct UiConfig {
     pub component_gap: f32,
     /// How the current playlist's song list is ordered.
     pub track_sort: TrackSort,
+    /// How the player component shows the song's artwork.
+    pub player_layout: PlayerLayout,
     /// Times each song was played, keyed by file path, for the most-used sort.
     pub track_plays: BTreeMap<String, u64>,
     /// Apple-style liquid glass for the selected component groups.
     pub liquid: GlassConfig,
 }
 
+impl UiConfig {
+    /// Puts the look and the dashboard arrangement back to the current
+    /// design, leaving everything else (Liquid Glass, background photo or
+    /// video, equalizer curve, spatial scene, volume, sort, play counts) as
+    /// the user set it.
+    pub fn apply_design_defaults(&mut self) {
+        let design = Self::default();
+        self.accent_a = design.accent_a;
+        self.accent_b = design.accent_b;
+        self.angle = design.angle;
+        self.glass = design.glass;
+        self.radius = design.radius;
+        self.glow = design.glow;
+        self.frame_color = design.frame_color;
+        self.frame_visible = design.frame_visible;
+        self.frame_opacity = design.frame_opacity;
+        self.frame_border_visible = design.frame_border_visible;
+        self.frame_border_width = design.frame_border_width;
+        self.panel_border_visible = design.panel_border_visible;
+        self.panel_border_width = design.panel_border_width;
+        self.background_color = design.background_color;
+        self.panels = design.panels;
+        self.component_gap = design.component_gap;
+        self.player_layout = design.player_layout;
+    }
+}
+
 impl Default for UiConfig {
     fn default() -> Self {
-        // BR1 Player's signature look (v0.2.0): green/blue accents on a deep
-        // near-black canvas, with the downloader, equalizer and spatial audio
-        // components off the dashboard (and their processors off with them)
-        // and the visualizer docked bottom right.
+        // BR1 Player's design (UI_DESIGN 2, the "Aurora" mockup): violet/cyan
+        // accents on a deep near-black canvas. Song list on the left, the
+        // player with a square cover in the middle, the visualizer on the
+        // right, playlist covers along the bottom and the equalizer bottom
+        // right. Downloader and spatial audio wait in the + menu.
         Self {
-            accent_a: [70, 220, 132],
-            accent_b: [30, 168, 220],
-            angle: 145.0,
+            accent_a: [124, 92, 255],
+            accent_b: [34, 211, 238],
+            angle: 132.0,
             glass: 1.0,
-            radius: 26.5,
+            radius: 16.0,
             glow: 1.0,
-            frame_color: [8, 19, 14],
+            frame_color: [18, 16, 26],
             frame_visible: true,
             frame_opacity: 0.40,
             frame_border_visible: false,
             frame_border_width: 0.0,
             panel_border_visible: false,
             panel_border_width: 1.30,
-            background_color: [8, 16, 12],
+            background_color: [12, 12, 19],
             background_image: None,
             background_video: None,
             background_dim: 0.0,
             background_blur: 0.0,
+            // Panels sit on the 24 x 12 dashboard grid (see app.rs, Cells),
+            // as exact cell fractions: song list 5 columns, player 12,
+            // visualizer 7 across the top 7 rows; playlists 17 columns and
+            // the equalizer 7 across the bottom 5 rows.
             panels: [
                 // Current playlist (left)
-                PanelRect::new(0.02445, 0.04702, 0.20016, 0.58934),
+                PanelRect::new(0.0, 0.0, 5.0 / 24.0, 7.0 / 12.0),
                 // Player (centre)
-                PanelRect::new(0.23267, 0.04702, 0.43471, 0.58934),
+                PanelRect::new(5.0 / 24.0, 0.0, 12.0 / 24.0, 7.0 / 12.0),
                 // Downloader (right) — off the dashboard by default
                 PanelRect {
-                    x: 0.67598,
-                    y: 0.04702,
-                    w: 0.29876,
-                    h: 0.58934,
+                    x: 17.0 / 24.0,
+                    y: 0.0,
+                    w: 7.0 / 24.0,
+                    h: 7.0 / 12.0,
                     visible: false,
                 },
                 // Playlist covers (bottom, spanning left + centre)
-                PanelRect::new(0.02445, 0.65413, 0.64293, 0.29676),
-                // Equalizer (bottom right) — off the dashboard by default
-                PanelRect {
-                    x: 0.67598,
-                    y: 0.65413,
-                    w: 0.29876,
-                    h: 0.29676,
-                    visible: false,
-                },
-                // Audio visualizer (bottom right)
-                PanelRect::new(0.68299, 0.65413, 0.26097, 0.29676),
+                PanelRect::new(0.0, 7.0 / 12.0, 17.0 / 24.0, 5.0 / 12.0),
+                // Equalizer (bottom right)
+                PanelRect::new(17.0 / 24.0, 7.0 / 12.0, 7.0 / 24.0, 5.0 / 12.0),
+                // Audio visualizer (right, beside the player)
+                PanelRect::new(17.0 / 24.0, 0.0, 7.0 / 24.0, 7.0 / 12.0),
                 // Spatial audio (right) — off the dashboard by default
                 PanelRect {
-                    x: 0.68299,
-                    y: 0.04702,
-                    w: 0.26097,
-                    h: 0.58934,
+                    x: 17.0 / 24.0,
+                    y: 0.0,
+                    w: 7.0 / 24.0,
+                    h: 7.0 / 12.0,
                     visible: false,
                 },
             ],
@@ -568,8 +634,9 @@ impl Default for UiConfig {
             spatial_enabled: false,
             volume: 0.306,
             muted: false,
-            component_gap: 8.0,
+            component_gap: 10.0,
             track_sort: TrackSort::default(),
+            player_layout: PlayerLayout::default(),
             track_plays: BTreeMap::new(),
             liquid: GlassConfig::default(),
         }
@@ -741,6 +808,12 @@ fn panel_key(index: usize) -> &'static str {
 }
 
 pub fn load_from(path: &Path) -> Option<Config> {
+    load_from_with(path, true)
+}
+
+/// `migrate_design`: bring a config saved by an older design to the current
+/// look. Off for the user's own layout presets, which are kept as saved.
+fn load_from_with(path: &Path, migrate_design: bool) -> Option<Config> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) => {
@@ -756,6 +829,7 @@ pub fn load_from(path: &Path) -> Option<Config> {
     let mut download_skip_existing = true;
     let mut ui = UiConfig::default();
     let mut has_hrtf_settings = false;
+    let mut design = 1u32;
 
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
@@ -925,9 +999,19 @@ pub fn load_from(path: &Path) -> Option<Config> {
             }
             "muted" => ui.muted = value == "1" || value.eq_ignore_ascii_case("true"),
             "ui_component_gap" => set_f32(&mut ui.component_gap, value, 0.0, 80.0),
+            "ui_design" => {
+                if let Ok(parsed) = value.trim().parse::<u32>() {
+                    design = parsed;
+                }
+            }
             "ui_track_sort" => {
                 if let Some(sort) = TrackSort::parse(value) {
                     ui.track_sort = sort;
+                }
+            }
+            "ui_player_art" => {
+                if let Some(layout) = PlayerLayout::parse(value) {
+                    ui.player_layout = layout;
                 }
             }
             "ui_track_plays" => {
@@ -1040,6 +1124,19 @@ pub fn load_from(path: &Path) -> Option<Config> {
                     }
                 }
             }
+        }
+    }
+
+    if migrate_design && design < UI_DESIGN {
+        if design < 4 {
+            // Saved by an older look: its colours and panel arrangement
+            // belong to that look, so start from the current design.
+            ui.apply_design_defaults();
+        } else {
+            // Design 4 already had this look; only its free-form panel
+            // positions predate the dashboard grid, so lay them out again.
+            let design_defaults = UiConfig::default();
+            ui.panels = design_defaults.panels;
         }
     }
 
@@ -1175,7 +1272,9 @@ pub fn save_to(path: &Path, config: &Config) {
         ));
     }
     let _ = writeln!(text, "ui_component_gap={:.1}", ui.component_gap);
+    let _ = writeln!(text, "ui_design={UI_DESIGN}");
     let _ = writeln!(text, "ui_track_sort={}", ui.track_sort.key());
+    let _ = writeln!(text, "ui_player_art={}", ui.player_layout.key());
     if !ui.track_plays.is_empty() {
         let plays = ui
             .track_plays
@@ -1454,7 +1553,7 @@ pub fn list_layouts_in(dir: &Path) -> Vec<String> {
 /// Loads a preset's UI configuration.
 pub fn load_layout_from(dir: &Path, name: &str) -> Option<UiConfig> {
     let path = layout_file(dir, name);
-    load_from(&path).map(|config| config.ui)
+    load_from_with(&path, false).map(|config| config.ui)
 }
 
 /// Copies the visual identity of a preset onto `target`: layout, colours,
@@ -1481,6 +1580,7 @@ pub fn apply_layout(target: &mut UiConfig, from: &UiConfig) {
     target.component_gap = from.component_gap;
     target.panels = from.panels;
     target.liquid = from.liquid;
+    target.player_layout = from.player_layout;
 }
 
 /// Removes a preset. True when a file was deleted.
@@ -1560,6 +1660,7 @@ mod tests {
         original.ui.liquid.targets.setup = true;
         original.ui.liquid.dark_tone.lift = 0.125;
         original.ui.spatial_enabled = false;
+        original.ui.player_layout = PlayerLayout::Backdrop;
         save_to(&path, &original);
 
         let loaded = load_from(&path).expect("config should load");
@@ -1597,6 +1698,7 @@ mod tests {
         assert!(loaded.ui.liquid.targets.transport);
         assert!(!loaded.ui.liquid.targets.settings_controls);
         assert!(!loaded.ui.spatial_enabled);
+        assert_eq!(loaded.ui.player_layout, PlayerLayout::Backdrop);
     }
 
     #[test]
@@ -1623,6 +1725,7 @@ mod tests {
         let mut ui = UiConfig::default();
         assert!(!ui.eq_active(), "the equalizer starts off by default");
 
+        ui.panels[EQUALIZER_PANEL].visible = false;
         ui.eq_enabled = true;
         assert!(
             !ui.eq_active(),

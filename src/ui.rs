@@ -1,6 +1,6 @@
 use egui::{
     self, pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, FontId, Painter, Rect, Response,
-    Sense, Shape, Stroke, TextureHandle, Ui,
+    Sense, Stroke, TextureHandle, Ui,
 };
 
 use crate::glass::GlassSlot;
@@ -20,6 +20,15 @@ pub enum Glyph {
     Volume,
     Mute,
     Note,
+    Shuffle,
+    Repeat,
+    RepeatOne,
+    Minimize,
+    Maximize,
+    Restore,
+    Power,
+    Check,
+    AppWindow,
 }
 
 /* ---------- covers ---------- */
@@ -68,6 +77,98 @@ pub fn placeholder_cover(painter: &Painter, rect: Rect, radius: f32, theme: &The
 
 /* ---------- glyphs ---------- */
 
+/// Font family names for the two Phosphor weights the app uses.
+const ICONS_REGULAR: &str = "phosphor";
+const ICONS_FILL: &str = "phosphor-fill";
+
+/// Registers the Phosphor icon fonts (regular and fill) with egui. Called
+/// once when the app starts.
+pub fn install_icon_fonts(ctx: &egui::Context) {
+    use egui_phosphor as phosphor;
+    let mut fonts = egui::FontDefinitions::default();
+    phosphor::add_font_bytes_as_family(
+        &mut fonts,
+        ICONS_REGULAR,
+        phosphor::Variant::Regular.font_bytes(),
+    );
+    phosphor::add_font_bytes_as_family(
+        &mut fonts,
+        ICONS_FILL,
+        phosphor::Variant::Fill.font_bytes(),
+    );
+    ctx.set_fonts(fonts);
+}
+
+/// The Phosphor codepoint for a glyph, and whether it uses the filled weight
+/// (transport controls are solid, everything else is a line icon).
+fn glyph_icon(glyph: Glyph) -> (&'static str, bool) {
+    use egui_phosphor::regular as icon;
+    match glyph {
+        Glyph::Prev => (icon::SKIP_BACK, true),
+        Glyph::Play => (icon::PLAY, true),
+        Glyph::Pause => (icon::PAUSE, true),
+        Glyph::Next => (icon::SKIP_FORWARD, true),
+        Glyph::Search => (icon::MAGNIFYING_GLASS, false),
+        Glyph::Plus => (icon::PLUS, false),
+        Glyph::Close => (icon::X, false),
+        Glyph::Sliders => (icon::SLIDERS_HORIZONTAL, false),
+        Glyph::Gear => (icon::GEAR_SIX, false),
+        Glyph::Volume => (icon::SPEAKER_HIGH, false),
+        Glyph::Mute => (icon::SPEAKER_X, false),
+        Glyph::Note => (icon::MUSIC_NOTES, false),
+        Glyph::Shuffle => (icon::SHUFFLE, false),
+        Glyph::Repeat => (icon::REPEAT, false),
+        Glyph::RepeatOne => (icon::REPEAT_ONCE, false),
+        Glyph::Minimize => (icon::MINUS, false),
+        Glyph::Maximize => (icon::SQUARE, false),
+        Glyph::Restore => (icon::COPY, false),
+        Glyph::Power => (icon::POWER, false),
+        Glyph::Check => (icon::CHECK, false),
+        Glyph::AppWindow => (icon::APP_WINDOW, false),
+    }
+}
+
+/// A bare icon that toggles a mode (shuffle, repeat): accent-coloured with a
+/// small dot underneath while on, a quiet disc under the pointer.
+pub fn toggle_icon_button(
+    ui: &Ui,
+    rect: Rect,
+    id: &str,
+    glyph: Glyph,
+    active: bool,
+    theme: &Theme,
+) -> Response {
+    let response = ui
+        .interact(rect, ui.scope_id().with(id), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let painter = ui.painter();
+    if response.hovered() || response.is_pointer_button_down_on() {
+        painter.circle_filled(
+            rect.center(),
+            rect.width() * 0.5,
+            Color32::from_white_alpha(if response.is_pointer_button_down_on() { 30 } else { 16 }),
+        );
+    }
+    let color = if active {
+        theme::lerp_color(theme.accent_b, Color32::WHITE, 0.2)
+    } else if response.hovered() {
+        Color32::WHITE
+    } else {
+        theme.muted()
+    };
+    paint_glyph(painter, rect.center(), rect.width() * 0.95, glyph, color);
+    if active {
+        painter.circle_filled(
+            pos2(rect.center().x, rect.bottom() - 2.0),
+            2.0,
+            theme.accent_b,
+        );
+    }
+    response
+}
+
+/// Paints a Phosphor icon centred on `center`. `scale` is the size of the
+/// control the icon sits in; the icon takes about 60% of it.
 pub fn paint_glyph(
     painter: &Painter,
     center: egui::Pos2,
@@ -75,189 +176,13 @@ pub fn paint_glyph(
     glyph: Glyph,
     color: Color32,
 ) {
-    let s = scale * 0.33;
-    let fill = Stroke::NONE;
-
-    match glyph {
-        Glyph::Play => {
-            painter.add(Shape::convex_polygon(
-                vec![
-                    center + vec2(-s * 0.5, -s * 0.95),
-                    center + vec2(-s * 0.5, s * 0.95),
-                    center + vec2(s * 1.0, 0.0),
-                ],
-                color,
-                fill,
-            ));
-        }
-        Glyph::Pause => {
-            let bar = vec2(s * 0.42, s * 1.85);
-            painter.rect_filled(
-                Rect::from_center_size(center + vec2(-s * 0.42, 0.0), bar),
-                s * 0.16,
-                color,
-            );
-            painter.rect_filled(
-                Rect::from_center_size(center + vec2(s * 0.42, 0.0), bar),
-                s * 0.16,
-                color,
-            );
-        }
-        Glyph::Prev | Glyph::Next => {
-            let dir = if glyph == Glyph::Prev { 1.0 } else { -1.0 };
-            let bar_center = center - vec2(s * 0.78 * dir, 0.0);
-            painter.rect_filled(
-                Rect::from_center_size(bar_center, vec2(s * 0.28, s * 1.8)),
-                s * 0.14,
-                color,
-            );
-            painter.add(Shape::convex_polygon(
-                vec![
-                    center + vec2(s * 0.62 * dir, -s * 0.9),
-                    center + vec2(s * 0.62 * dir, s * 0.9),
-                    center + vec2(-s * 0.5 * dir, 0.0),
-                ],
-                color,
-                fill,
-            ));
-        }
-        Glyph::Search => {
-            painter.circle_stroke(
-                center - vec2(s * 0.16, s * 0.16),
-                s * 0.72,
-                Stroke::new(s * 0.22, color),
-            );
-            painter.line_segment(
-                [
-                    center + vec2(s * 0.36, s * 0.36),
-                    center + vec2(s * 0.98, s * 0.98),
-                ],
-                Stroke::new(s * 0.24, color),
-            );
-        }
-        Glyph::Plus => {
-            painter.line_segment(
-                [center - vec2(s * 0.75, 0.0), center + vec2(s * 0.75, 0.0)],
-                Stroke::new(s * 0.24, color),
-            );
-            painter.line_segment(
-                [center - vec2(0.0, s * 0.75), center + vec2(0.0, s * 0.75)],
-                Stroke::new(s * 0.24, color),
-            );
-        }
-        Glyph::Close => {
-            painter.line_segment(
-                [
-                    center - vec2(s * 0.62, s * 0.62),
-                    center + vec2(s * 0.62, s * 0.62),
-                ],
-                Stroke::new(s * 0.22, color),
-            );
-            painter.line_segment(
-                [
-                    center + vec2(s * 0.62, -s * 0.62),
-                    center + vec2(-s * 0.62, s * 0.62),
-                ],
-                Stroke::new(s * 0.22, color),
-            );
-        }
-        Glyph::Sliders => {
-            for (index, offset) in [(-0.62f32, -0.5f32), (0.0, 0.0), (0.62, 0.5)] {
-                let y = center.y + s * offset;
-                painter.line_segment(
-                    [pos2(center.x - s * 0.92, y), pos2(center.x + s * 0.92, y)],
-                    Stroke::new(s * 0.16, color),
-                );
-                painter.circle_filled(pos2(center.x + s * index, y), s * 0.22, color);
-            }
-        }
-        Glyph::Gear => {
-            // Classic settings cog: a thick rim ring with a hollow hub and
-            // eight stubby teeth grown out of it.
-            let teeth = 8usize;
-            for index in 0..teeth {
-                let angle = index as f32 * std::f32::consts::TAU / teeth as f32;
-                let dir = vec2(angle.cos(), angle.sin());
-                painter.line_segment(
-                    [center + dir * s * 0.70, center + dir * s * 1.04],
-                    Stroke::new(s * 0.32, color),
-                );
-            }
-            painter.circle_stroke(center, s * 0.60, Stroke::new(s * 0.26, color));
-        }
-        Glyph::Volume | Glyph::Mute => {
-            painter.add(Shape::convex_polygon(
-                vec![
-                    center + vec2(-s * 0.9, -s * 0.3),
-                    center + vec2(-s * 0.4, -s * 0.3),
-                    center + vec2(s * 0.15, -s * 0.8),
-                    center + vec2(s * 0.15, s * 0.8),
-                    center + vec2(-s * 0.4, s * 0.3),
-                    center + vec2(-s * 0.9, s * 0.3),
-                ],
-                color,
-                fill,
-            ));
-            if glyph == Glyph::Volume {
-                painter.circle_stroke(
-                    center + vec2(s * 0.25, 0.0),
-                    s * 0.55,
-                    Stroke::new(s * 0.14, color),
-                );
-                painter.circle_stroke(
-                    center + vec2(s * 0.25, 0.0),
-                    s * 0.95,
-                    Stroke::new(s * 0.14, color),
-                );
-            } else {
-                painter.line_segment(
-                    [
-                        center + vec2(s * 0.35, -s * 0.45),
-                        center + vec2(s * 0.95, s * 0.45),
-                    ],
-                    Stroke::new(s * 0.16, color),
-                );
-                painter.line_segment(
-                    [
-                        center + vec2(s * 0.95, -s * 0.45),
-                        center + vec2(s * 0.35, s * 0.45),
-                    ],
-                    Stroke::new(s * 0.16, color),
-                );
-            }
-        }
-        Glyph::Note => {
-            let head = s * 0.30;
-            let left = center + vec2(-s * 0.5, s * 0.55);
-            let right = center + vec2(s * 0.55, s * 0.20);
-            painter.circle_filled(left, head, color);
-            painter.circle_filled(right, head, color);
-            painter.rect_filled(
-                Rect::from_min_size(
-                    pos2(left.x + head * 0.7, center.y - s * 1.25),
-                    vec2(s * 0.16, left.y - center.y + s * 1.25 - head * 0.4),
-                ),
-                0.0,
-                color,
-            );
-            painter.rect_filled(
-                Rect::from_min_size(
-                    pos2(right.x + head * 0.7, center.y - s * 0.85),
-                    vec2(s * 0.16, right.y - center.y + s * 0.85 - head * 0.4),
-                ),
-                0.0,
-                color,
-            );
-            painter.rect_filled(
-                Rect::from_min_size(
-                    pos2(left.x + head * 0.7, center.y - s * 1.25),
-                    vec2(right.x - left.x, s * 0.18),
-                ),
-                0.0,
-                color,
-            );
-        }
-    }
+    let (codepoint, filled) = glyph_icon(glyph);
+    let family = egui::FontFamily::Name(if filled { ICONS_FILL } else { ICONS_REGULAR }.into());
+    let size = (scale * 0.6).max(6.0);
+    let galley = painter.layout_no_wrap(codepoint.to_string(), FontId::new(size, family), color);
+    // Centre the glyph's own box (not the line box) on the point.
+    let offset = galley.rect.center() - egui::Pos2::ZERO;
+    painter.galley(center - offset, galley, color);
 }
 
 pub fn glyph_button(
@@ -315,48 +240,45 @@ fn glyph_button_inner(
             slot,
         );
 
+    let pressed = response.is_pointer_button_down_on();
     if !glass {
-        // Non-glass fallback: every transport control keeps a visible button
-        // face, otherwise prev/next/mute read as floating glyphs once Liquid
-        // Glass is paused (for example behind a video background).
-        let (background, border) = if filled {
-            let fill = if response.hovered() {
-                theme::lerp_color(theme.accent_a, Color32::WHITE, 0.14)
-            } else {
-                theme.accent_a
-            };
-            (fill, Color32::from_rgba_unmultiplied(255, 255, 255, 70))
-        } else if response.is_pointer_button_down_on() {
-            (
-                with_alpha(theme.accent_a, 95),
-                with_alpha(theme.accent_a, 175),
-            )
-        } else if response.hovered() {
-            (
-                Color32::from_rgba_unmultiplied(255, 255, 255, 34),
-                with_alpha(theme.accent_a, 120),
-            )
-        } else {
-            (
-                Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-                with_alpha(theme.accent_a, 60),
-            )
-        };
-
-        painter.circle_filled(rect.center(), rect.width() * 0.5, background);
-        painter.circle_stroke(
-            rect.center(),
-            rect.width() * 0.5,
-            Stroke::new(1.0_f32, border),
-        );
+        let radius = rect.width() * 0.5;
+        if filled {
+            // The main action: an accent gradient disc with a soft glow
+            // around it; it brightens on hover and sinks a little on press.
+            // Two stacked soft halos so the glow fades without a visible ring.
+            let glow = if response.hovered() { 30 } else { 20 };
+            theme::radial_glow(painter, rect.center(), radius * 2.0, theme.accent_a, glow);
+            theme::radial_glow(painter, rect.center(), radius * 1.45, theme.accent_a, glow);
+            let disc_radius = if pressed { radius * 0.94 } else { radius };
+            let lift = if response.hovered() { 0.14 } else { 0.0 };
+            theme::gradient_circle(
+                painter,
+                rect.center(),
+                disc_radius,
+                theme::lerp_color(theme.accent_a, Color32::WHITE, lift),
+                theme::lerp_color(theme.accent_b, Color32::WHITE, lift),
+                135.0,
+            );
+        } else if pressed || response.hovered() {
+            // Secondary controls are bare icons; a quiet disc appears only
+            // under the pointer.
+            painter.circle_filled(
+                rect.center(),
+                radius,
+                Color32::from_white_alpha(if pressed { 34 } else { 18 }),
+            );
+        }
     }
     paint_glyph(
         painter,
         rect.center(),
-        rect.width(),
+        if filled { rect.width() * 0.8 } else { rect.width() * 1.05 },
         glyph,
         if filled {
             theme.on_accent()
+        } else if response.hovered() {
+            Color32::WHITE
         } else {
             theme.text()
         },
@@ -387,9 +309,9 @@ pub fn circle_button(
     paint_glyph(
         ui.painter(),
         rect.center(),
-        rect.width() * 0.9,
+        rect.width() * 0.78,
         glyph,
-        theme.text(),
+        Color32::WHITE,
     );
     response
 }
@@ -402,7 +324,7 @@ pub fn pill_button_sized(
     theme: &Theme,
     slot: GlassSlot,
 ) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 38.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 32.0), Sense::click());
     let painter = ui.painter();
     theme::paint_pill(
         painter,
@@ -453,7 +375,7 @@ pub fn chip_button(
         Align2::CENTER_CENTER,
         label,
         FontId::proportional(11.0),
-        if active { theme.text() } else { theme.muted() },
+        chip_text_color(theme, active),
     );
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
@@ -472,6 +394,7 @@ pub fn chip(
 
 /// A chip that always paints its pill face in egui, for use over artwork where
 /// the real glass pass is hidden.
+#[allow(dead_code)]
 pub fn chip_solid(
     ui: &Ui,
     rect: Rect,
@@ -527,7 +450,7 @@ fn chip_inner(
         Align2::CENTER_CENTER,
         label,
         FontId::proportional(11.0),
-        if active { theme.text() } else { theme.muted() },
+        chip_text_color(theme, active),
     );
     response
 }
@@ -772,7 +695,7 @@ pub fn menu_item(ui: &mut Ui, label: &str, glyph: Glyph, theme: &Theme) -> Respo
     paint_glyph(
         painter,
         pos2(rect.left() + 20.0, rect.center().y),
-        18.0,
+        24.0,
         glyph,
         theme.accent_b,
     );
@@ -802,4 +725,195 @@ pub fn status_dot(ui: &Ui, pos: egui::Pos2, label: &str, active: bool, theme: &T
         FontId::proportional(11.0),
         color,
     );
+}
+
+/// Chip label colour: the accent, lifted toward white, when the chip is on.
+fn chip_text_color(theme: &Theme, active: bool) -> Color32 {
+    if active {
+        theme::lerp_color(theme.accent_b, Color32::WHITE, 0.35)
+    } else {
+        theme.muted()
+    }
+}
+
+/// Settings slider in the design's style: a thin rail that fills with the
+/// accent, a solid white knob with a soft shadow (ringed in the accent under
+/// the pointer), then an editable number box and the label. Drop-in for
+/// `egui::Slider::new(value, range).text(label)` on `f32` values.
+pub struct ValueSlider<'a> {
+    value: &'a mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    text: String,
+}
+
+impl<'a> ValueSlider<'a> {
+    pub fn new(value: &'a mut f32, range: std::ops::RangeInclusive<f32>) -> Self {
+        Self {
+            value,
+            range,
+            text: String::new(),
+        }
+    }
+
+    pub fn text(mut self, text: impl Into<String>) -> Self {
+        self.text = text.into();
+        self
+    }
+}
+
+impl egui::Widget for ValueSlider<'_> {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let Self { value, range, text } = self;
+        let (min, max) = (*range.start(), *range.end());
+        let span = (max - min).max(f32::EPSILON);
+        let accent = ui.visuals().selection.bg_fill;
+        let ring = ui.visuals().widgets.hovered.bg_stroke.color;
+
+        ui.horizontal(|ui| {
+            let size = vec2(ui.spacing().slider_width, ui.spacing().interact_size.y);
+            let (rect, mut response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+            let knob = 8.0;
+            let rail = Rect::from_min_max(
+                pos2(rect.left() + knob, rect.center().y - 2.0),
+                pos2(rect.right() - knob, rect.center().y + 2.0),
+            );
+            if response.dragged() || response.clicked() {
+                if let Some(pointer) = response.interact_pointer_pos() {
+                    let t = ((pointer.x - rail.left()) / rail.width().max(1.0)).clamp(0.0, 1.0);
+                    let next = min + t * span;
+                    if (next - *value).abs() > f32::EPSILON {
+                        *value = next;
+                        response.mark_changed();
+                    }
+                }
+            }
+
+            let t = ((*value - min) / span).clamp(0.0, 1.0);
+            let x = rail.left() + rail.width() * t;
+            let center = pos2(x, rail.center().y);
+            let painter = ui.painter();
+            painter.rect_filled(rail, 2.0, Color32::from_white_alpha(26));
+            painter.rect_filled(
+                Rect::from_min_max(rail.min, pos2(x, rail.max.y)),
+                2.0,
+                accent,
+            );
+            painter.circle_filled(center + vec2(0.0, 1.0), knob + 1.0, Color32::from_black_alpha(80));
+            painter.circle_filled(center, knob, Color32::WHITE);
+            if response.hovered() || response.dragged() {
+                painter.circle_stroke(center, knob + 3.0, Stroke::new(1.5, ring));
+            }
+            if response.hovered() || response.dragged() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+
+            let number = ui.add(
+                egui::DragValue::new(value)
+                    .range(range.clone())
+                    .speed(span / 300.0)
+                    .max_decimals(3),
+            );
+            if number.changed() {
+                response.mark_changed();
+            }
+            if !text.is_empty() {
+                ui.label(text);
+            }
+            response
+        })
+        .inner
+    }
+}
+
+/// On/off switch with its label, used for every yes/no option in Settings:
+/// an accent-filled track with a white knob that slides across. Drop-in for
+/// `ui.checkbox(value, label)`.
+pub struct Toggle<'a> {
+    value: &'a mut bool,
+    label: String,
+}
+
+impl<'a> Toggle<'a> {
+    pub fn new(value: &'a mut bool, label: impl Into<String>) -> Self {
+        Self {
+            value,
+            label: label.into(),
+        }
+    }
+}
+
+impl egui::Widget for Toggle<'_> {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let Self { value, label } = self;
+        let accent = ui.visuals().selection.bg_fill;
+        let text_color = ui.visuals().widgets.inactive.fg_stroke.color;
+        let font = FontId::proportional(13.0);
+        let galley = ui
+            .painter()
+            .layout_no_wrap(label, font, text_color);
+        let track = vec2(36.0, 20.0);
+        let gap = if galley.size().x > 0.0 { 10.0 } else { 0.0 };
+        let size = vec2(track.x + gap + galley.size().x, track.y.max(galley.size().y) + 4.0);
+        let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
+        if response.clicked() {
+            *value = !*value;
+            response.mark_changed();
+        }
+        let response = response.on_hover_cursor(CursorIcon::PointingHand);
+
+        let t = ui.ctx().animate_bool(response.id, *value);
+        let track_rect = Rect::from_min_size(pos2(rect.left(), rect.center().y - track.y * 0.5), track);
+        let painter = ui.painter();
+        paint_switch(painter, track_rect, t, response.hovered(), accent);
+        painter.galley(
+            pos2(track_rect.right() + gap, rect.center().y - galley.size().y * 0.5),
+            galley,
+            text_color,
+        );
+        response
+    }
+}
+
+/// The on/off switch face: an opaque grey track that fills with `accent` as
+/// `t` goes from 0 (off) to 1 (on), and a white knob that slides across.
+pub fn paint_switch(painter: &Painter, track: Rect, t: f32, hovered: bool, accent: Color32) {
+    let off = Color32::from_gray(if hovered { 70 } else { 56 });
+    let radius = track.height() * 0.5;
+    painter.rect_filled(track, radius, theme::lerp_color(off, accent, t.clamp(0.0, 1.0)));
+    if hovered {
+        painter.rect_stroke(
+            track,
+            radius,
+            Stroke::new(1.0, Color32::from_white_alpha(60)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let knob_r = radius - 3.0;
+    let knob_x = egui::lerp(
+        (track.left() + 3.0 + knob_r)..=(track.right() - 3.0 - knob_r),
+        t.clamp(0.0, 1.0),
+    );
+    let knob = pos2(knob_x, track.center().y);
+    painter.circle_filled(knob + vec2(0.0, 1.0), knob_r, Color32::from_black_alpha(60));
+    painter.circle_filled(knob, knob_r, Color32::WHITE);
+}
+
+/// A title-bar control of the frameless window (minimize, maximize, close):
+/// a bare line icon with a soft disc under the pointer. `danger` turns that
+/// disc red, for close.
+pub fn window_button(ui: &Ui, rect: Rect, id: &str, glyph: Glyph, danger: bool, theme: &Theme) -> Response {
+    let response = ui.interact(rect, ui.scope_id().with(id), Sense::click());
+    let painter = ui.painter();
+    let hot = response.hovered() || response.is_pointer_button_down_on();
+    if hot {
+        let fill = if danger {
+            Color32::from_rgb(229, 72, 77)
+        } else {
+            Color32::from_white_alpha(if response.is_pointer_button_down_on() { 30 } else { 18 })
+        };
+        painter.circle_filled(rect.center(), rect.width() * 0.5, fill);
+    }
+    let color = if hot { Color32::WHITE } else { theme.muted() };
+    paint_glyph(painter, rect.center(), rect.width() * 0.62, glyph, color);
+    response
 }

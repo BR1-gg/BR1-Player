@@ -7,9 +7,12 @@ mod deps;
 mod download;
 mod glass;
 mod library;
+mod mini_player;
 mod queue;
 mod spatial;
 mod theme;
+#[cfg(windows)]
+mod tray;
 mod ui;
 mod visualizer;
 mod video_bg;
@@ -26,7 +29,7 @@ use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
-use crate::app::PlayerApp;
+use crate::app::{PlayerApp, WindowEdge, WindowRequest};
 use crate::config::GlassTone;
 use crate::glass::{GlassShapeSpec, GlassSlot, GlassSpec};
 
@@ -68,6 +71,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     event_loop.set_control_flow(ControlFlow::Wait);
 
     let mut app = App::new(paths, autoplay, open_downloads, download_url);
+    // The tray's events arrive on other threads; they wake the loop with
+    // an empty user event.
+    app.proxy = Some(event_loop.create_proxy());
     event_loop.run_app(&mut app)?;
     Ok(())
 }
@@ -85,6 +91,21 @@ struct App {
     player: Option<PlayerApp>,
     liquid: Option<Liquid>,
     last_frame: Instant,
+    /// The close control was pressed; the event loop exits on its next turn.
+    exit_requested: bool,
+    /// Size and corner radius (physical px) of the rounded window region last
+    /// applied, so it is only rebuilt when one of them changes.
+    window_shape: Option<(u32, u32, u32)>,
+    proxy: Option<winit::event_loop::EventLoopProxy<()>>,
+    #[cfg(windows)]
+    tray: Option<tray::Tray>,
+    /// The mini player opened from the tray icon, while it is open.
+    mini: Option<mini_player::MiniPlayer>,
+    /// When the mini player last closed: a click on the tray icon that
+    /// closed it (by taking focus) must not reopen it straight away.
+    mini_closed_at: Option<Instant>,
+    /// Which popup that was.
+    mini_closed_kind: Option<mini_player::PopupKind>,
 }
 
 impl App {
@@ -106,6 +127,156 @@ impl App {
             player: None,
             liquid: None,
             last_frame: Instant::now(),
+            exit_requested: false,
+            window_shape: None,
+            proxy: None,
+            #[cfg(windows)]
+            tray: None,
+            mini: None,
+            mini_closed_at: None,
+            mini_closed_kind: None,
+        }
+    }
+
+    fn close_mini_player(&mut self) {
+        if let Some(mini) = self.mini.take() {
+            self.mini_closed_at = Some(Instant::now());
+            self.mini_closed_kind = Some(mini.kind);
+        }
+    }
+
+    fn show_main_window(&self) {
+        if let Some(window) = &self.window {
+            window.set_visible(true);
+            window.set_minimized(false);
+            window.focus_window();
+            window.request_redraw();
+        }
+    }
+
+    /// Carries out tray clicks and keeps the tray menu up to date.
+    #[cfg(windows)]
+    fn handle_tray(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(tray) = self.tray.as_mut() else {
+            return;
+        };
+        let actions = tray.poll();
+        if let Some(player) = self.player.as_ref() {
+            tray.sync(&player.now_playing());
+        }
+        for action in actions {
+            match action {
+                tray::TrayAction::ShowWindow => {
+                    self.close_mini_player();
+                    self.show_main_window();
+                }
+                tray::TrayAction::TogglePopup(kind, anchor) => {
+                    // A click on the icon while its popup is open first
+                    // takes focus away (closing it); don't reopen it then.
+                    let just_closed = self.mini_closed_kind == Some(kind)
+                        && self
+                            .mini_closed_at
+                            .is_some_and(|at| at.elapsed().as_millis() < 400);
+                    let same_open = self.mini.as_ref().is_some_and(|mini| mini.kind == kind);
+                    self.close_mini_player();
+                    if !same_open && !just_closed {
+                        if let Some(gpu) = self.gpu.as_ref() {
+                            self.mini = mini_player::MiniPlayer::open(
+                                event_loop,
+                                gpu,
+                                (anchor.x, anchor.y, anchor.width, anchor.height),
+                                kind,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Window events of the mini player; true when the event was its own.
+    fn mini_player_event(&mut self, window_id: WindowId, event: &WindowEvent) -> bool {
+        let Some(mini) = self.mini.as_mut() else {
+            return false;
+        };
+        if mini.window.id() != window_id {
+            return false;
+        }
+        match event {
+            WindowEvent::Focused(false) | WindowEvent::CloseRequested => {
+                self.close_mini_player();
+            }
+            WindowEvent::RedrawRequested => {
+                let action = match (self.gpu.as_ref(), self.player.as_mut()) {
+                    (Some(gpu), Some(player)) => mini.render(gpu, player),
+                    _ => None,
+                };
+                match action {
+                    Some(mini_player::MiniAction::ShowMainWindow) => {
+                        self.close_mini_player();
+                        self.show_main_window();
+                    }
+                    Some(mini_player::MiniAction::Quit) => {
+                        self.close_mini_player();
+                        if let Some(player) = self.player.as_mut() {
+                            player.on_close();
+                        }
+                        self.exit_requested = true;
+                    }
+                    Some(mini_player::MiniAction::Close) => self.close_mini_player(),
+                    None => {}
+                }
+            }
+            other => {
+                if mini.on_event(other) {
+                    mini.window.request_redraw();
+                }
+            }
+        }
+        true
+    }
+
+    /// Carries out what the player's own title-bar controls asked for, and
+    /// keeps the rounded window region in step with the window size.
+    fn apply_window_requests(&mut self, window: &Window) {
+        let Some(player) = self.player.as_mut() else {
+            return;
+        };
+        if let Some(request) = player.window_request.take() {
+            match request {
+                WindowRequest::Minimize => window.set_minimized(true),
+                WindowRequest::ToggleMaximize => window.set_maximized(!window.is_maximized()),
+                WindowRequest::Close => {
+                    player.on_close();
+                    self.exit_requested = true;
+                }
+                WindowRequest::Drag => {
+                    let _ = window.drag_window();
+                }
+                WindowRequest::Resize(edge) => {
+                    use winit::window::ResizeDirection as Dir;
+                    let direction = match edge {
+                        WindowEdge::North => Dir::North,
+                        WindowEdge::South => Dir::South,
+                        WindowEdge::East => Dir::East,
+                        WindowEdge::West => Dir::West,
+                        WindowEdge::NorthEast => Dir::NorthEast,
+                        WindowEdge::NorthWest => Dir::NorthWest,
+                        WindowEdge::SouthEast => Dir::SouthEast,
+                        WindowEdge::SouthWest => Dir::SouthWest,
+                    };
+                    let _ = window.drag_resize_window(direction);
+                }
+            }
+        }
+
+        player.window_maximized = window.is_maximized();
+        let size = window.inner_size();
+        let radius = (player.window_corner_radius() * window.scale_factor() as f32).round() as u32;
+        let shape = (size.width, size.height, radius);
+        if self.window_shape != Some(shape) && size.width > 0 && size.height > 0 {
+            window_shape::set_rounded(window, size.width, size.height, radius);
+            self.window_shape = Some(shape);
         }
     }
 
@@ -322,8 +493,11 @@ impl ApplicationHandler for App {
             return;
         }
 
-        let attributes = Window::default_attributes()
+        let attributes = with_app_icon(Window::default_attributes())
             .with_title("BR1 Player")
+            // The app draws its own title bar (controls beside the settings
+            // gear) and rounds the window corners itself.
+            .with_decorations(false)
             .with_inner_size(LogicalSize::new(1180.0, 760.0))
             .with_min_inner_size(LogicalSize::new(900.0, 560.0));
         let window = Arc::new(
@@ -341,7 +515,7 @@ impl ApplicationHandler for App {
             None,
             Some(gpu.device.limits().max_texture_dimension_2d as usize),
         );
-        let player = PlayerApp::new(
+        let mut player = PlayerApp::new(
             &self.egui_ctx,
             std::mem::take(&mut self.initial_paths),
             self.autoplay,
@@ -349,6 +523,7 @@ impl ApplicationHandler for App {
             self.download_url.take(),
             true,
         );
+        player.custom_frame = true;
         let liquid = Liquid::new(&gpu.device, gpu.config.format);
 
         self.window = Some(window.clone());
@@ -357,6 +532,22 @@ impl ApplicationHandler for App {
         self.player = Some(player);
         self.liquid = Some(liquid);
         self.last_frame = Instant::now();
+
+        #[cfg(windows)]
+        if let Some(proxy) = self.proxy.clone() {
+            self.tray = match tray::Tray::new(proxy) {
+                Ok(tray) => {
+                    config::audit("tray icon ready");
+                    eprintln!("tray icon ready");
+                    Some(tray)
+                }
+                Err(err) => {
+                    config::audit(&format!("tray icon unavailable: {err}"));
+                    eprintln!("tray icon unavailable: {err}");
+                    None
+                }
+            };
+        }
 
         window.request_redraw();
     }
@@ -367,6 +558,9 @@ impl ApplicationHandler for App {
         window_id: WindowId,
         event: WindowEvent,
     ) {
+        if self.mini_player_event(window_id, &event) {
+            return;
+        }
         let Some(window) = self.window.clone() else {
             return;
         };
@@ -391,6 +585,7 @@ impl ApplicationHandler for App {
                 if let Some(gpu) = self.gpu.as_mut() {
                     gpu.ensure_size(size.width, size.height);
                 }
+                self.apply_window_requests(&window);
                 window.request_redraw();
             }
             WindowEvent::ScaleFactorChanged { .. } => {
@@ -400,7 +595,10 @@ impl ApplicationHandler for App {
                 }
                 window.request_redraw();
             }
-            WindowEvent::RedrawRequested => self.render(),
+            WindowEvent::RedrawRequested => {
+                self.render();
+                self.apply_window_requests(&window);
+            }
             _ => {}
         }
 
@@ -409,7 +607,17 @@ impl ApplicationHandler for App {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(windows)]
+        self.handle_tray(event_loop);
+        if self.exit_requested {
+            event_loop.exit();
+            return;
+        }
+        // The mini player shows live progress while it is open.
+        if let Some(mini) = &self.mini {
+            mini.window.request_redraw();
+        }
         let liquid_animating = self.liquid.as_ref().is_some_and(|liquid| liquid.animating);
         if self.egui_ctx.has_requested_repaint() || liquid_animating {
             if let Some(window) = &self.window {
@@ -782,4 +990,85 @@ fn material_for(spec: &GlassSpec) -> liquid_rust::Material {
     }
 
     material
+}
+/* ---------- rounded frameless window (Windows) ---------- */
+
+/// Clips the frameless window to a rounded rectangle with a Win32 window
+/// region, so the desktop shows through the corners. `radius` 0 (maximized)
+/// removes the region.
+#[cfg(windows)]
+mod window_shape {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use winit::window::Window;
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateRoundRectRgn(x1: i32, y1: i32, x2: i32, y2: i32, w: i32, h: i32) -> isize;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWindowRgn(hwnd: isize, region: isize, redraw: i32) -> i32;
+    }
+
+    pub fn set_rounded(window: &Window, width: u32, height: u32, radius: u32) {
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+            return;
+        };
+        let hwnd = win32.hwnd.get();
+        // SAFETY: plain Win32 calls on this process's own window handle.
+        // After SetWindowRgn succeeds the system owns the region, so it is
+        // not freed here.
+        unsafe {
+            if radius == 0 {
+                SetWindowRgn(hwnd, 0, 1);
+                return;
+            }
+            let diameter = (radius * 2) as i32;
+            let region = CreateRoundRectRgn(
+                0,
+                0,
+                width as i32 + 1,
+                height as i32 + 1,
+                diameter,
+                diameter,
+            );
+            if region != 0 {
+                SetWindowRgn(hwnd, region, 1);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod window_shape {
+    pub fn set_rounded(_window: &winit::window::Window, _width: u32, _height: u32, _radius: u32) {}
+}
+
+/* ---------- window + taskbar icon ---------- */
+
+/// Gives the window the BR1 logo embedded in the exe (resource 1, see
+/// build.rs): a small icon for the window and a large one for the taskbar.
+/// Without these the taskbar shows the generic Windows icon even though the
+/// exe file itself has the logo.
+#[cfg(windows)]
+fn with_app_icon(
+    attributes: winit::window::WindowAttributes,
+) -> winit::window::WindowAttributes {
+    use winit::dpi::PhysicalSize;
+    use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+    use winit::window::Icon;
+
+    let small = Icon::from_resource(1, Some(PhysicalSize::new(32, 32))).ok();
+    let large = Icon::from_resource(1, Some(PhysicalSize::new(256, 256))).ok();
+    attributes.with_window_icon(small).with_taskbar_icon(large)
+}
+
+#[cfg(not(windows))]
+fn with_app_icon(
+    attributes: winit::window::WindowAttributes,
+) -> winit::window::WindowAttributes {
+    attributes
 }

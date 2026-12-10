@@ -124,6 +124,11 @@ impl Theme {
     pub fn danger(&self) -> Color32 {
         Color32::from_rgb(255, 121, 138)
     }
+
+    /// Finished work, such as a completed download.
+    pub fn success(&self) -> Color32 {
+        Color32::from_rgb(111, 220, 154)
+    }
 }
 
 pub fn with_alpha(color: Color32, alpha: u8) -> Color32 {
@@ -343,6 +348,51 @@ pub fn paint_backdrop(painter: &Painter, rect: Rect, theme: &Theme, time: f64) {
 }
 
 /// Smooth radial fade from a colour to transparent.
+/// A disc filled with a linear gradient from `a` to `b` along `angle`, with
+/// a one-pixel feathered rim so the edge is smooth (a plain mesh has no
+/// anti-aliasing and looks jagged on round shapes).
+pub fn gradient_circle(
+    painter: &Painter,
+    center: Pos2,
+    radius: f32,
+    a: Color32,
+    b: Color32,
+    angle: f32,
+) {
+    if radius <= 0.5 {
+        return;
+    }
+    let dir = vec2(angle.to_radians().cos(), angle.to_radians().sin());
+    let color_at = |p: Pos2| {
+        let t = ((p - center).dot(dir) / (radius * 2.0) + 0.5).clamp(0.0, 1.0);
+        lerp_color(a, b, t)
+    };
+    // One physical pixel of feathering, whatever the display scale.
+    let feather = 1.0 / painter.ctx().pixels_per_point();
+    let segments = ((radius * 2.0).ceil() as usize).clamp(48, 160);
+    let mut mesh = Mesh::default();
+    mesh.colored_vertex(center, color_at(center));
+    for index in 0..segments {
+        let angle = std::f32::consts::TAU * index as f32 / segments as f32;
+        let unit = vec2(angle.cos(), angle.sin());
+        let inner = center + unit * (radius - feather * 0.5);
+        let outer = center + unit * (radius + feather * 0.5);
+        let color = color_at(inner);
+        mesh.colored_vertex(inner, color);
+        mesh.colored_vertex(outer, Color32::TRANSPARENT);
+    }
+    let n = segments as u32;
+    for index in 0..n {
+        let next = (index + 1) % n;
+        let (inner, outer) = (1 + index * 2, 2 + index * 2);
+        let (inner_next, outer_next) = (1 + next * 2, 2 + next * 2);
+        mesh.add_triangle(0, inner, inner_next);
+        mesh.add_triangle(inner, outer, outer_next);
+        mesh.add_triangle(inner, outer_next, inner_next);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
 pub fn radial_glow(painter: &Painter, center: Pos2, radius: f32, color: Color32, alpha: u8) {
     if radius <= 0.5 {
         return;
@@ -374,7 +424,9 @@ pub fn paint_dashboard_frame(
     if !theme.frame_visible {
         return;
     }
-    let radius = (theme.radius + 10.0).min(rect.width().min(rect.height()) * 0.12);
+    // Panel radius plus the gap the panels sit in from this edge (see
+    // app::FRAME_GAP), so the dashboard corners follow the panel corners.
+    let radius = (theme.radius + crate::app::FRAME_GAP).min(rect.width().min(rect.height()) * 0.5);
 
     for (grow, shadow_alpha) in [(18.0, 8u8), (10.0, 14), (4.0, 30)] {
         painter.rect_filled(
@@ -534,21 +586,28 @@ pub fn paint_icon_button(
     ) {
         return;
     }
+    // A solid dark disc a shade above the canvas with a hairline rim; the
+    // rim picks up the accent under the pointer.
     let radius = rect.width().min(rect.height()) * 0.5;
+    let base = lerp_color(lerp_color(theme.bg(), theme.accent_a, 0.06), Color32::WHITE, 0.045);
     let fill = if active {
-        with_alpha(theme.accent(), 120)
+        lerp_color(base, theme.accent_a, 0.35)
     } else if hovered {
-        with_alpha(theme.accent_a, 64)
+        lerp_color(base, Color32::WHITE, 0.05)
     } else {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 14)
+        base
     };
     painter.circle_filled(rect.center(), radius, fill);
     painter.circle_stroke(
         rect.center(),
-        radius,
+        radius - 0.5,
         Stroke::new(
             1.0_f32,
-            with_alpha(theme.accent_a, if hovered { 110 } else { 52 }),
+            if hovered || active {
+                with_alpha(theme.accent_b, 130)
+            } else {
+                Color32::from_white_alpha(22)
+            },
         ),
     );
 }
@@ -623,30 +682,22 @@ fn paint_pill_inner(
         );
         return;
     }
-    let fill = if active {
-        with_alpha(theme.accent_a, 72)
+    // Quiet frosted pill with a hairline rim; "on" chips take the accent
+    // as a tint and rim (their label turns accent too, see ui.rs).
+    let (fill, border) = if active {
+        (with_alpha(theme.accent_b, 34), with_alpha(theme.accent_b, 130))
+    } else if pressed {
+        (Color32::from_white_alpha(30), Color32::from_white_alpha(50))
     } else if hovered {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 34)
+        (Color32::from_white_alpha(22), Color32::from_white_alpha(44))
     } else {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+        (Color32::from_white_alpha(13), Color32::from_white_alpha(22))
     };
     painter.rect_filled(rect, radius, fill);
     painter.rect_stroke(
         rect,
         radius,
-        Stroke::new(
-            1.0_f32,
-            with_alpha(
-                theme.accent_a,
-                if active {
-                    100
-                } else if hovered {
-                    85
-                } else {
-                    48
-                },
-            ),
-        ),
+        Stroke::new(1.0_f32, border),
         StrokeKind::Inside,
     );
 }

@@ -22,6 +22,7 @@ pub enum GlassSlot {
     None,
     TopBar,
     Transport,
+    #[allow(dead_code)] // Player chips became icon toggles; the glass target stays configurable.
     PlayerChip,
     DownloaderAction,
     OptionChip,
@@ -156,7 +157,8 @@ pub fn enabled(theme: &Theme, slot: GlassSlot) -> bool {
         GlassSlot::ListRow => glass.targets.lists,
         GlassSlot::Panel => glass.targets.panels,
         GlassSlot::Slider => glass.targets.sliders,
-        GlassSlot::SettingsControl => glass.targets.settings_controls,
+        // Settings always use their own solid controls, never glass.
+        GlassSlot::SettingsControl => false,
         GlassSlot::Setup => glass.targets.setup,
     }
 }
