@@ -917,3 +917,201 @@ pub fn window_button(ui: &Ui, rect: Rect, id: &str, glyph: Glyph, danger: bool, 
     paint_glyph(painter, rect.center(), rect.width() * 0.62, glyph, color);
     response
 }
+
+/* ---------- audio visualizer styles ---------- */
+
+/// Draws the visualizer in `plot` (the area above the baseline) in the
+/// chosen style. `spectrum` and `peaks` are 0..1 per band (low to high),
+/// `wave` is the recent waveform in −1..1. Shared by the visualizer panel
+/// and the style previews in Settings.
+pub fn paint_visualizer(
+    painter: &Painter,
+    plot: Rect,
+    style: crate::config::VisualizerStyle,
+    spectrum: &[f32],
+    peaks: &[f32],
+    wave: &[f32],
+    theme: &Theme,
+) {
+    use crate::config::VisualizerStyle as Style;
+    if plot.width() < 8.0 || plot.height() < 8.0 || spectrum.is_empty() {
+        return;
+    }
+    let bands = spectrum.len();
+    let gap = if plot.width() / bands as f32 > 6.0 { 3.0 } else { 1.0 };
+    let bar_width = ((plot.width() - gap * (bands - 1) as f32) / bands as f32).max(1.0);
+    let x_of = |index: usize| plot.left() + index as f32 * (bar_width + gap);
+
+    match style {
+        Style::Bars => {
+            for (index, value) in spectrum.iter().enumerate() {
+                let height = (value * plot.height()).max(2.0);
+                let x = x_of(index);
+                let bar = Rect::from_min_max(
+                    pos2(x, plot.bottom() - height),
+                    pos2(x + bar_width, plot.bottom()),
+                );
+                theme::gradient_rect(painter, bar, bar_width * 0.35, theme.accent_a, theme.accent_b, 90.0);
+            }
+        }
+        Style::Mirror => {
+            let mid = plot.center().y;
+            for (index, value) in spectrum.iter().enumerate() {
+                let half = (value * plot.height() * 0.5).max(1.5);
+                let x = x_of(index);
+                let top = Rect::from_min_max(pos2(x, mid - half), pos2(x + bar_width, mid));
+                let bottom = Rect::from_min_max(pos2(x, mid), pos2(x + bar_width, mid + half));
+                theme::gradient_rect(painter, top, bar_width * 0.35, theme.accent_b, theme.accent_a, 90.0);
+                theme::gradient_rect(painter, bottom, bar_width * 0.35, theme.accent_a, theme.accent_b, 90.0);
+            }
+        }
+        Style::Wave => {
+            let mid = plot.center().y;
+            painter.line_segment(
+                [pos2(plot.left(), mid), pos2(plot.right(), mid)],
+                Stroke::new(1.0, Color32::from_white_alpha(18)),
+            );
+            if wave.len() >= 2 {
+                let amplitude = plot.height() * 0.46;
+                let points: Vec<egui::Pos2> = wave
+                    .iter()
+                    .enumerate()
+                    .map(|(index, sample)| {
+                        pos2(
+                            plot.left() + plot.width() * index as f32 / (wave.len() - 1) as f32,
+                            mid - sample * amplitude,
+                        )
+                    })
+                    .collect();
+                // A soft glow under a bright core line.
+                painter.add(egui::Shape::line(
+                    points.clone(),
+                    Stroke::new(7.0, with_alpha(theme.accent_b, 46)),
+                ));
+                painter.add(egui::Shape::line(
+                    points,
+                    Stroke::new(2.4, theme::lerp_color(theme.accent_b, Color32::WHITE, 0.25)),
+                ));
+            }
+        }
+        Style::Spectrum => {
+            // Smooth curve through the bands (cosine interpolation), filled
+            // with a fading gradient and outlined by a bright line.
+            let steps = (bands * 3).max(2);
+            let level = |t: f32| {
+                let f = t * (bands - 1) as f32;
+                let k = f.floor() as usize;
+                let u = f - k as f32;
+                let a = spectrum[k.min(bands - 1)];
+                let b = spectrum[(k + 1).min(bands - 1)];
+                let w = (1.0 - (u * std::f32::consts::PI).cos()) * 0.5;
+                a + (b - a) * w
+            };
+            let points: Vec<egui::Pos2> = (0..=steps)
+                .map(|step| {
+                    let t = step as f32 / steps as f32;
+                    pos2(
+                        plot.left() + plot.width() * t,
+                        plot.bottom() - (level(t) * plot.height()).max(1.0),
+                    )
+                })
+                .collect();
+            let mut mesh = egui::Mesh::default();
+            let top_color = with_alpha(theme.accent_b, 170);
+            let bottom_color = with_alpha(theme.accent_a, 12);
+            for point in &points {
+                mesh.colored_vertex(*point, top_color);
+                mesh.colored_vertex(pos2(point.x, plot.bottom()), bottom_color);
+            }
+            for index in 0..points.len() as u32 - 1 {
+                let (a, b, c, d) = (index * 2, index * 2 + 1, index * 2 + 2, index * 2 + 3);
+                mesh.add_triangle(a, b, c);
+                mesh.add_triangle(b, d, c);
+            }
+            painter.add(egui::Shape::mesh(mesh));
+            painter.add(egui::Shape::line(
+                points,
+                Stroke::new(2.0, theme::lerp_color(theme.accent_b, Color32::WHITE, 0.3)),
+            ));
+        }
+        Style::Led => {
+            // Fewer, wider columns; each is the loudest of its bands.
+            let columns = ((plot.width() / 16.0) as usize).clamp(8, 24).min(bands);
+            let rows = ((plot.height() / 12.0) as usize).clamp(6, 18);
+            let column_w = plot.width() / columns as f32;
+            let row_h = plot.height() / rows as f32;
+            let hot = Color32::from_rgb(255, 79, 180);
+            for column in 0..columns {
+                let from = column * bands / columns;
+                let to = ((column + 1) * bands / columns).max(from + 1);
+                let value = spectrum[from..to].iter().fold(0.0f32, |m, v| m.max(*v));
+                let lit = (value * rows as f32).round() as usize;
+                for row in 0..rows {
+                    let cell = Rect::from_min_size(
+                        pos2(
+                            plot.left() + column as f32 * column_w + 1.5,
+                            plot.bottom() - (row + 1) as f32 * row_h + 1.5,
+                        ),
+                        vec2((column_w - 3.0).max(1.0), (row_h - 3.0).max(1.0)),
+                    );
+                    let height = row as f32 / rows as f32;
+                    let color = if row >= lit {
+                        Color32::from_white_alpha(14)
+                    } else if height >= 0.72 {
+                        hot
+                    } else if height >= 0.45 {
+                        theme.accent_a
+                    } else {
+                        theme.accent_b
+                    };
+                    painter.rect_filled(cell, 2.0, color);
+                }
+            }
+        }
+        Style::Peaks => {
+            let thin = (bar_width * 0.8).max(1.5);
+            for (index, value) in spectrum.iter().enumerate() {
+                let x = x_of(index) + (bar_width - thin) * 0.5;
+                let height = (value * plot.height()).max(1.0);
+                let bar = Rect::from_min_max(
+                    pos2(x, plot.bottom() - height),
+                    pos2(x + thin, plot.bottom()),
+                );
+                theme::gradient_rect(
+                    painter,
+                    bar,
+                    1.0,
+                    with_alpha(theme.accent_a, 150),
+                    with_alpha(theme.accent_b, 230),
+                    90.0,
+                );
+                let peak = peaks.get(index).copied().unwrap_or(*value).max(*value);
+                let cap_y = plot.bottom() - (peak * plot.height()).max(2.0);
+                painter.rect_filled(
+                    Rect::from_min_max(pos2(x - 0.5, cap_y - 3.0), pos2(x + thin + 0.5, cap_y)),
+                    1.0,
+                    Color32::WHITE,
+                );
+            }
+        }
+    }
+}
+
+/// A made-up but music-like spectrum and waveform, for the style previews.
+pub fn sample_visualizer_data(bands: usize) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let spectrum: Vec<f32> = (0..bands)
+        .map(|index| {
+            let x = index as f32 / bands as f32;
+            let body = (-((x - 0.28) / 0.22).powi(2)).exp() * 0.8 + 0.22 * (1.0 - x);
+            (body * (0.75 + 0.25 * (index as f32 * 1.7).sin().abs()) + 0.04).clamp(0.04, 1.0)
+        })
+        .collect();
+    let peaks = spectrum.iter().map(|v| (v + 0.12).min(1.0)).collect();
+    let wave = (0..80)
+        .map(|index| {
+            let t = index as f32 / 80.0 * std::f32::consts::TAU;
+            ((t * 2.0).sin() * 0.55 + (t * 5.0).sin() * 0.25 + (t * 11.0).sin() * 0.1).clamp(-1.0, 1.0)
+        })
+        .collect();
+    (spectrum, peaks, wave)
+}

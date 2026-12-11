@@ -67,6 +67,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // Before any window exists: a fixed taskbar identity, so the taskbar
+    // button takes the window's own logo (see window_shape::set_app_id).
+    window_shape::set_app_id();
     let event_loop = EventLoop::new()?;
     event_loop.set_control_flow(ControlFlow::Wait);
 
@@ -505,6 +508,7 @@ impl ApplicationHandler for App {
                 .create_window(attributes)
                 .expect("failed to create the BR1 Player window"),
         );
+        window_shape::set_app_icon(&window);
 
         let gpu = pollster::block_on(Gpu::new(window.clone())).expect("failed to start wgpu");
         let egui_state = egui_winit::State::new(
@@ -1040,11 +1044,88 @@ mod window_shape {
             }
         }
     }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn LoadImageW(instance: isize, name: *const u16, kind: u32, cx: i32, cy: i32, flags: u32) -> isize;
+        fn GetSystemMetrics(index: i32) -> i32;
+        fn SetClassLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
+        fn SendMessageW(hwnd: isize, message: u32, wparam: usize, lparam: isize) -> isize;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> isize;
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SetCurrentProcessExplicitAppUserModelID(id: *const u16) -> i32;
+    }
+
+    /// Gives the process a fixed taskbar identity (AppUserModelID). Without
+    /// one, Windows identifies the app by its exe path and shows the icon it
+    /// cached for that path, which can be stale (the blank square) until
+    /// Explorer restarts. With an explicit identity and no shortcut, the
+    /// taskbar uses the window's own icon, which `set_app_icon` sets.
+    pub fn set_app_id() {
+        let id: Vec<u16> = "BR1gg.BR1Player".encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: a null-terminated UTF-16 string that outlives the call.
+        unsafe {
+            SetCurrentProcessExplicitAppUserModelID(id.as_ptr());
+        }
+    }
+
+    /// Puts the BR1 logo (resource 1, see build.rs) on the window everywhere
+    /// Windows looks for it: the window's big and small icons and its window
+    /// class icons. The taskbar, Alt-Tab and pinned buttons do not all read
+    /// the same one, and winit only sets the window icons, so without the
+    /// class icons the taskbar can still show the blank default.
+    pub fn set_app_icon(window: &Window) {
+        const IMAGE_ICON: u32 = 1;
+        const LR_DEFAULTCOLOR: u32 = 0;
+        const SM_CXICON: i32 = 11;
+        const SM_CXSMICON: i32 = 49;
+        const GCLP_HICON: i32 = -14;
+        const GCLP_HICONSM: i32 = -34;
+        const WM_SETICON: u32 = 0x0080;
+        const ICON_SMALL: usize = 0;
+        const ICON_BIG: usize = 1;
+
+        let Ok(handle) = window.window_handle() else {
+            return;
+        };
+        let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+            return;
+        };
+        let hwnd = win32.hwnd.get();
+        // SAFETY: plain Win32 calls on this process's own window and its own
+        // exe's resources. The icons are not shared handles; they live as
+        // long as the window, which is the whole run of the app.
+        unsafe {
+            let module = GetModuleHandleW(std::ptr::null());
+            // MAKEINTRESOURCE(1): the resource id travels in the pointer.
+            let resource = 1usize as *const u16;
+            let big_size = GetSystemMetrics(SM_CXICON).max(32);
+            let small_size = GetSystemMetrics(SM_CXSMICON).max(16);
+            let big = LoadImageW(module, resource, IMAGE_ICON, big_size, big_size, LR_DEFAULTCOLOR);
+            let small = LoadImageW(module, resource, IMAGE_ICON, small_size, small_size, LR_DEFAULTCOLOR);
+            if big != 0 {
+                SetClassLongPtrW(hwnd, GCLP_HICON, big);
+                SendMessageW(hwnd, WM_SETICON, ICON_BIG, big);
+            }
+            if small != 0 {
+                SetClassLongPtrW(hwnd, GCLP_HICONSM, small);
+                SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small);
+            }
+        }
+    }
 }
 
 #[cfg(not(windows))]
 mod window_shape {
     pub fn set_rounded(_window: &winit::window::Window, _width: u32, _height: u32, _radius: u32) {}
+    pub fn set_app_icon(_window: &winit::window::Window) {}
+    pub fn set_app_id() {}
 }
 
 /* ---------- window + taskbar icon ---------- */

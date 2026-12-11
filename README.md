@@ -20,7 +20,9 @@ It is a portable Windows app with no account, no cloud library and no installer.
   several downloads at once, and watch per-track progress.
 - **Shape the sound** — a real 10-band equalizer with Flat, Bass, Vocal and Club
   presets.
-- **See the music** — a live spectrum visualizer that reacts to the track.
+- **See the music** — a live visualizer in six styles: Bars, Mirror, Wave (the
+  real waveform), Spectrum, LED and Peaks. Pick one in Settings → Appearance →
+  Visualizer style; every style follows the theme colours.
 - **Listen in 3D** — true binaural spatial audio for headphones. Front, back,
   above and below sound like different directions, not just left/right volume.
   Move the sound around, set its distance and height, turn the listener's head,

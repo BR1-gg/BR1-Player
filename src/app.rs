@@ -327,6 +327,11 @@ pub struct PlayerApp {
     settings_tab: SettingsTab,
     layout_edit: bool,
     spectrum: Vec<f32>,
+    /// Recent waveform (−1..1), for the Wave visualizer style.
+    waveform: Vec<f32>,
+    /// Peak caps per band, for the Peaks style: they jump up with the
+    /// level and fall back slowly.
+    spectrum_peaks: Vec<f32>,
     background_tex: Option<TextureHandle>,
     background_loaded: Option<PathBuf>,
     /// Decoded photo kept in memory so blur changes do not re-read the file.
@@ -485,6 +490,8 @@ impl PlayerApp {
             settings_tab: SettingsTab::Appearance,
             layout_edit: false,
             spectrum: vec![0.0; SPECTRUM_BINS],
+            waveform: Vec::new(),
+            spectrum_peaks: vec![0.0; SPECTRUM_BINS],
             background_tex: None,
             background_loaded: None,
             background_source: None,
@@ -2068,16 +2075,52 @@ impl PlayerApp {
             self.spectrum.resize(SPECTRUM_BINS, 0.0);
         }
 
-        let target = if let Some(audio) = &self.audio {
+        let (target, samples) = if let Some(audio) = &self.audio {
             let (samples, rate) = audio.visualizer_samples(1_024);
-            visualizer::spectrum(&samples, rate, SPECTRUM_BINS)
+            (visualizer::spectrum(&samples, rate, SPECTRUM_BINS), samples)
         } else {
-            vec![0.0; SPECTRUM_BINS]
+            (vec![0.0; SPECTRUM_BINS], Vec::new())
         };
 
         for (current, next) in self.spectrum.iter_mut().zip(target) {
             let speed = if next > *current { 0.55 } else { 0.13 };
             *current += (next - *current) * speed;
+        }
+
+        // Peak caps: up at once, down slowly.
+        if self.spectrum_peaks.len() != self.spectrum.len() {
+            self.spectrum_peaks = self.spectrum.clone();
+        }
+        for (peak, value) in self.spectrum_peaks.iter_mut().zip(&self.spectrum) {
+            *peak = value.max(*peak - 0.012);
+        }
+
+        // Waveform for the Wave style: the latest samples, averaged down to
+        // 160 points and auto-scaled so quiet songs still show a clear line.
+        const WAVE_POINTS: usize = 160;
+        let playing = self.is_playing() && !samples.is_empty();
+        let mut wave = vec![0.0f32; WAVE_POINTS];
+        if playing {
+            let chunk = (samples.len() / WAVE_POINTS).max(1);
+            for (index, point) in wave.iter_mut().enumerate() {
+                let start = (index * chunk).min(samples.len());
+                let end = (start + chunk).min(samples.len());
+                let slice = &samples[start..end];
+                if !slice.is_empty() {
+                    *point = slice.iter().sum::<f32>() / slice.len() as f32;
+                }
+            }
+            let peak = wave.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(0.05);
+            let gain = (0.9 / peak).min(8.0);
+            for point in &mut wave {
+                *point = (*point * gain).clamp(-1.0, 1.0);
+            }
+        }
+        if self.waveform.len() != WAVE_POINTS {
+            self.waveform = vec![0.0; WAVE_POINTS];
+        }
+        for (current, next) in self.waveform.iter_mut().zip(wave) {
+            *current += (next - *current) * 0.5;
         }
 
         let visualizer_visible = self.config.ui.panels[PanelKind::Visualizer.index()].visible;
@@ -5839,11 +5882,12 @@ impl PlayerApp {
             return;
         }
 
-        let bars = self.spectrum.len().max(1);
-        let gap = 3.0;
-        let bar_width = (rect.width() - gap * (bars - 1) as f32) / bars as f32;
-        // A frequency scale under the bars when there is room for it.
-        let show_scale = rect.height() > 90.0 && rect.width() > 160.0;
+        let style = self.config.ui.visualizer_style;
+        // A frequency scale under the bars when there is room for it. The
+        // Wave style shows time, not frequency, so it has no scale.
+        let show_scale = rect.height() > 90.0
+            && rect.width() > 160.0
+            && style != config::VisualizerStyle::Wave;
         let baseline = rect.bottom() - if show_scale { 24.0 } else { 12.0 };
         let max_height = baseline - rect.top() - 16.0;
         if show_scale {
@@ -5882,19 +5926,19 @@ impl PlayerApp {
                 );
             }
         }
-        for (index, value) in self.spectrum.iter().enumerate() {
-            let height = (value * max_height).max(2.0);
-            let x = rect.left() + index as f32 * (bar_width + gap);
-            let bar = Rect::from_min_max(pos2(x, baseline - height), pos2(x + bar_width, baseline));
-            theme::gradient_rect(
-                ui.painter(),
-                bar,
-                bar_width * 0.35,
-                theme.accent_a,
-                theme.accent_b,
-                90.0,
-            );
-        }
+        let plot = Rect::from_min_max(
+            pos2(rect.left(), baseline - max_height),
+            pos2(rect.right(), baseline),
+        );
+        ui::paint_visualizer(
+            ui.painter(),
+            plot,
+            style,
+            &self.spectrum,
+            &self.spectrum_peaks,
+            &self.waveform,
+            &theme,
+        );
 
         ui::status_dot(
             ui,
@@ -7077,6 +7121,69 @@ impl PlayerApp {
             self.config.ui.frame_color = frame;
             self.config.ui.background_color = bg;
             self.refresh_theme(ui.ctx());
+            self.save_config();
+        }
+
+        Self::settings_heading(
+            ui,
+            theme,
+            "VISUALIZER STYLE",
+            "How the audio visualizer draws the music. Every style follows the theme colours.",
+        );
+        let (preview_spectrum, preview_peaks, preview_wave) = ui::sample_visualizer_data(16);
+        let mut picked_style = None;
+        ui.horizontal_wrapped(|ui| {
+            for style in config::VisualizerStyle::ALL {
+                let (tile, response) = ui.allocate_exact_size(vec2(92.0, 64.0), Sense::click());
+                let painter = ui.painter();
+                let radius = 12.0;
+                painter.rect_filled(tile, radius, Color32::from_rgb(11, 10, 18));
+                let plot = Rect::from_min_max(
+                    pos2(tile.left() + 8.0, tile.top() + 6.0),
+                    pos2(tile.right() - 8.0, tile.bottom() - 22.0),
+                );
+                ui::paint_visualizer(
+                    painter,
+                    plot,
+                    style,
+                    &preview_spectrum,
+                    &preview_peaks,
+                    &preview_wave,
+                    theme,
+                );
+                painter.text(
+                    pos2(tile.left() + 8.0, tile.bottom() - 10.0),
+                    Align2::LEFT_CENTER,
+                    style.label(),
+                    FontId::proportional(9.5),
+                    theme.muted(),
+                );
+                let selected = self.config.ui.visualizer_style == style;
+                painter.rect_stroke(
+                    tile,
+                    radius,
+                    Stroke::new(
+                        if selected { 2.0 } else { 1.0 },
+                        if selected {
+                            Color32::WHITE
+                        } else if response.hovered() {
+                            Color32::from_white_alpha(110)
+                        } else {
+                            Color32::from_white_alpha(22)
+                        },
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+                if response
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    picked_style = Some(style);
+                }
+            }
+        });
+        if let Some(style) = picked_style {
+            self.config.ui.visualizer_style = style;
             self.save_config();
         }
 

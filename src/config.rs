@@ -64,6 +64,62 @@ impl TrackSort {
     }
 }
 
+/// How the audio visualizer draws the sound.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VisualizerStyle {
+    /// One bar per band, low to high (the original look).
+    #[default]
+    Bars,
+    /// Bars mirrored up and down from a centre line.
+    Mirror,
+    /// The waveform itself, like an oscilloscope.
+    Wave,
+    /// The spectrum as a filled curve with a bright top line.
+    Spectrum,
+    /// Hi-fi LED columns.
+    Led,
+    /// Thin bars with peak caps that fall back slowly.
+    Peaks,
+}
+
+impl VisualizerStyle {
+    pub const ALL: [VisualizerStyle; 6] = [
+        Self::Bars,
+        Self::Mirror,
+        Self::Wave,
+        Self::Spectrum,
+        Self::Led,
+        Self::Peaks,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Bars => "bars",
+            Self::Mirror => "mirror",
+            Self::Wave => "wave",
+            Self::Spectrum => "spectrum",
+            Self::Led => "led",
+            Self::Peaks => "peaks",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim().to_ascii_lowercase();
+        Self::ALL.into_iter().find(|style| style.key() == value)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bars => "BARS",
+            Self::Mirror => "MIRROR",
+            Self::Wave => "WAVE",
+            Self::Spectrum => "SPECTRUM",
+            Self::Led => "LED",
+            Self::Peaks => "PEAKS",
+        }
+    }
+}
+
 /// How the player component shows the song's artwork.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PlayerLayout {
@@ -530,6 +586,8 @@ pub struct UiConfig {
     pub track_sort: TrackSort,
     /// How the player component shows the song's artwork.
     pub player_layout: PlayerLayout,
+    /// How the audio visualizer draws the sound.
+    pub visualizer_style: VisualizerStyle,
     /// Times each song was played, keyed by file path, for the most-used sort.
     pub track_plays: BTreeMap<String, u64>,
     /// Apple-style liquid glass for the selected component groups.
@@ -637,6 +695,7 @@ impl Default for UiConfig {
             component_gap: 10.0,
             track_sort: TrackSort::default(),
             player_layout: PlayerLayout::default(),
+            visualizer_style: VisualizerStyle::default(),
             track_plays: BTreeMap::new(),
             liquid: GlassConfig::default(),
         }
@@ -1009,6 +1068,11 @@ fn load_from_with(path: &Path, migrate_design: bool) -> Option<Config> {
                     ui.track_sort = sort;
                 }
             }
+            "ui_visualizer_style" => {
+                if let Some(style) = VisualizerStyle::parse(value) {
+                    ui.visualizer_style = style;
+                }
+            }
             "ui_player_art" => {
                 if let Some(layout) = PlayerLayout::parse(value) {
                     ui.player_layout = layout;
@@ -1275,6 +1339,7 @@ pub fn save_to(path: &Path, config: &Config) {
     let _ = writeln!(text, "ui_design={UI_DESIGN}");
     let _ = writeln!(text, "ui_track_sort={}", ui.track_sort.key());
     let _ = writeln!(text, "ui_player_art={}", ui.player_layout.key());
+    let _ = writeln!(text, "ui_visualizer_style={}", ui.visualizer_style.key());
     if !ui.track_plays.is_empty() {
         let plays = ui
             .track_plays
@@ -1581,6 +1646,7 @@ pub fn apply_layout(target: &mut UiConfig, from: &UiConfig) {
     target.panels = from.panels;
     target.liquid = from.liquid;
     target.player_layout = from.player_layout;
+    target.visualizer_style = from.visualizer_style;
 }
 
 /// Removes a preset. True when a file was deleted.
@@ -1661,6 +1727,7 @@ mod tests {
         original.ui.liquid.dark_tone.lift = 0.125;
         original.ui.spatial_enabled = false;
         original.ui.player_layout = PlayerLayout::Backdrop;
+        original.ui.visualizer_style = VisualizerStyle::Led;
         save_to(&path, &original);
 
         let loaded = load_from(&path).expect("config should load");
@@ -1699,6 +1766,7 @@ mod tests {
         assert!(!loaded.ui.liquid.targets.settings_controls);
         assert!(!loaded.ui.spatial_enabled);
         assert_eq!(loaded.ui.player_layout, PlayerLayout::Backdrop);
+        assert_eq!(loaded.ui.visualizer_style, VisualizerStyle::Led);
     }
 
     #[test]
