@@ -385,7 +385,15 @@ impl PlayerApp {
         theme.real_glass = real_glass;
         configure_style(egui_ctx, &theme);
 
-        let (audio, status) = match AudioEngine::new() {
+        // Tests never open the sound card: the UI tests build several apps in
+        // one process, and opening and closing the real Windows audio device
+        // (WASAPI) over and over crashed GitHub's test machine at random.
+        // The app already runs without audio output, so tests use that path.
+        #[cfg(not(test))]
+        let engine = AudioEngine::new();
+        #[cfg(test)]
+        let engine: Result<AudioEngine, String> = Err("No audio output in tests.".to_string());
+        let (audio, status) = match engine {
             Ok(mut engine) => {
                 let warning = engine.configure(&mut config.ui);
                 (Some(engine), warning)
