@@ -78,7 +78,7 @@ pub fn tools_dir() -> Option<PathBuf> {
         .and_then(|path| std::fs::read_to_string(path).ok())
     {
         let dir = PathBuf::from(saved.trim());
-        if dir.join("yt-dlp.exe").is_file() {
+        if dir.join(crate::platform::exe("yt-dlp")).is_file() {
             return Some(dir);
         }
     }
@@ -86,8 +86,8 @@ pub fn tools_dir() -> Option<PathBuf> {
     let mut candidates = Vec::new();
 
     // Stable per-user folder that survives app updates.
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        candidates.push(PathBuf::from(local).join("BR1 Player").join("bin"));
+    if let Some(local) = crate::platform::data_base() {
+        candidates.push(local.join("BR1 Player").join("bin"));
     }
     // Portable installs keep the tools next to the exe.
     if let Ok(exe) = std::env::current_exe() {
@@ -115,7 +115,7 @@ pub fn tools_dir() -> Option<PathBuf> {
 
     if let Some(dir) = candidates
         .iter()
-        .find(|dir| dir.join("yt-dlp.exe").is_file())
+        .find(|dir| dir.join(crate::platform::exe("yt-dlp")).is_file())
     {
         remember_tools_dir(dir);
         return Some(dir.clone());
@@ -126,13 +126,22 @@ pub fn tools_dir() -> Option<PathBuf> {
     candidates.first().cloned()
 }
 
+/// A download tool by name (`yt-dlp`, `spotdl`, `ffmpeg`): the copy in the
+/// tools folder, or on Linux one the system already has on its `PATH`.
 fn tool(dir: &Path, name: &str) -> Result<PathBuf, String> {
-    let path = dir.join(name);
+    let path = dir.join(crate::platform::exe(name));
     if path.is_file() {
-        Ok(path)
-    } else {
-        Err(format!("{name} is missing from the bin folder."))
+        return Ok(path);
     }
+    if !cfg!(windows) {
+        if let Some(system) = crate::platform::on_path(name) {
+            return Ok(system);
+        }
+    }
+    Err(format!(
+        "{} is missing from the bin folder.",
+        crate::platform::exe(name)
+    ))
 }
 
 /// Writable folder the bundled one-file tools unpack themselves into.
@@ -147,8 +156,8 @@ pub fn tool_temp_dir() -> Option<PathBuf> {
     CACHE
         .get_or_init(|| {
             let mut candidates = Vec::new();
-            if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-                candidates.push(PathBuf::from(local).join("BR1 Player").join("tmp"));
+            if let Some(local) = crate::platform::data_base() {
+                candidates.push(local.join("BR1 Player").join("tmp"));
             }
             candidates.push(std::env::temp_dir().join("br1-player-temp"));
             if let Some(dir) = tools_dir() {
@@ -411,7 +420,7 @@ pub fn parse_found_songs(line: &str) -> Option<usize> {
 
 pub fn yt_dlp_resolve(url: &str) -> Result<Handle, String> {
     let dir = tools_dir().ok_or_else(missing_tools)?;
-    let program = tool(&dir, "yt-dlp.exe")?;
+    let program = tool(&dir, "yt-dlp")?;
 
     let mut args = vec![
         "--flat-playlist".to_string(),
@@ -441,7 +450,7 @@ pub fn yt_dlp_track(
     quality: u16,
 ) -> Result<Handle, String> {
     let dir = tools_dir().ok_or_else(missing_tools)?;
-    let program = tool(&dir, "yt-dlp.exe")?;
+    let program = tool(&dir, "yt-dlp")?;
 
     // `subfolder` is a relative path under the music root, already
     // sanitized by the caller (single name or `A\B` for nested playlists).
@@ -500,8 +509,8 @@ pub fn spotdl(
     subfolder: Option<&str>,
 ) -> Result<Handle, String> {
     let dir = tools_dir().ok_or_else(missing_tools)?;
-    let program = tool(&dir, "spotdl.exe")?;
-    let ffmpeg = tool(&dir, "ffmpeg.exe")?;
+    let program = tool(&dir, "spotdl")?;
+    let ffmpeg = tool(&dir, "ffmpeg")?;
 
     let output = match subfolder {
         Some(name) => root.join(name).join("{artist} - {title}.{output-ext}"),
@@ -541,8 +550,8 @@ pub fn download_playlist_cover(
     subfolder: &str,
 ) -> Result<(), String> {
     let dir = tools_dir().ok_or_else(missing_tools)?;
-    let yt_dlp = tool(&dir, "yt-dlp.exe")?;
-    let ffmpeg = tool(&dir, "ffmpeg.exe")?;
+    let yt_dlp = tool(&dir, "yt-dlp")?;
+    let ffmpeg = tool(&dir, "ffmpeg")?;
 
     let folder = root.join(subfolder);
     std::fs::create_dir_all(&folder).map_err(|err| format!("Cannot create folder: {err}"))?;
@@ -637,7 +646,7 @@ fn fetch_image(yt_dlp: &Path, folder: &Path, url: &str) -> Option<std::path::Pat
 /// Fallback: saves the first video's thumbnail as `<subfolder>/cover.jpg`.
 pub fn yt_dlp_playlist_cover(url: &str, root: &Path, subfolder: &str) -> Result<Handle, String> {
     let dir = tools_dir().ok_or_else(missing_tools)?;
-    let program = tool(&dir, "yt-dlp.exe")?;
+    let program = tool(&dir, "yt-dlp")?;
 
     let template = format!("{}/cover.%(ext)s", subfolder);
     let args = vec![

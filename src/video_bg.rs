@@ -185,7 +185,7 @@ impl VideoBackground {
         }
 
         let Some(ffmpeg) = find_ffmpeg() else {
-            self.error = Some("Background video needs ffmpeg.exe in the bin folder.".to_string());
+            self.error = Some("Background video needs ffmpeg (in the bin folder, or installed on the system).".to_string());
             return;
         };
 
@@ -344,7 +344,7 @@ fn find_ffmpeg() -> Option<PathBuf> {
 
     // Prefer the folder the app installs its tools into.
     if let Some(dir) = crate::download::tools_dir() {
-        candidates.push(dir.join("ffmpeg.exe"));
+        candidates.push(dir.join(crate::platform::exe("ffmpeg")));
     }
 
     // Look next to the exe and in neighbouring `bin` folders. `tools_dir`
@@ -352,15 +352,15 @@ fn find_ffmpeg() -> Option<PathBuf> {
     // on it: ffmpeg is searched for independently.
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("ffmpeg.exe"));
-            candidates.push(dir.join("bin").join("ffmpeg.exe"));
+            candidates.push(dir.join(crate::platform::exe("ffmpeg")));
+            candidates.push(dir.join("bin").join(crate::platform::exe("ffmpeg")));
             let mut ancestor = dir.to_path_buf();
             for _ in 0..4 {
                 match ancestor.parent() {
                     Some(parent) => {
                         ancestor = parent.to_path_buf();
-                        candidates.push(ancestor.join("ffmpeg.exe"));
-                        candidates.push(ancestor.join("bin").join("ffmpeg.exe"));
+                        candidates.push(ancestor.join(crate::platform::exe("ffmpeg")));
+                        candidates.push(ancestor.join("bin").join(crate::platform::exe("ffmpeg")));
                     }
                     None => break,
                 }
@@ -368,20 +368,21 @@ fn find_ffmpeg() -> Option<PathBuf> {
         }
     }
     if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("ffmpeg.exe"));
-        candidates.push(cwd.join("bin").join("ffmpeg.exe"));
+        candidates.push(cwd.join(crate::platform::exe("ffmpeg")));
+        candidates.push(cwd.join("bin").join(crate::platform::exe("ffmpeg")));
     }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let dir = PathBuf::from(local).join("BR1 Player").join("bin");
-        candidates.push(dir.join("ffmpeg.exe"));
+    if let Some(local) = crate::platform::data_base() {
+        let dir = local.join("BR1 Player").join("bin");
+        candidates.push(dir.join(crate::platform::exe("ffmpeg")));
     }
 
     if let Some(found) = candidates.into_iter().find(|path| path.is_file()) {
         return Some(found);
     }
 
-    // Anything on PATH (spawn fails harmlessly when there is none).
-    Some(PathBuf::from("ffmpeg.exe"))
+    // One the system has on PATH (on Linux, the distribution's ffmpeg);
+    // otherwise the bare name, whose spawn fails harmlessly.
+    Some(crate::platform::on_path("ffmpeg").unwrap_or_else(|| PathBuf::from(crate::platform::exe("ffmpeg"))))
 }
 
 #[cfg(windows)]

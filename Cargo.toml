@@ -30,3 +30,17 @@ opt-level = 2
 [target.'cfg(windows)'.dependencies]
 # System tray icon with a native menu (the Tauri project's tray crate).
 tray-icon = { version = "0.28", default-features = false }
+# The Windows media session (volume flyout, lock screen, media keys, apps
+# that list running players). Same version the dependency tree already uses.
+windows = { version = "0.62", features = [
+    "Foundation",
+    "Media",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_System_WinRT",
+] }
+
+[target.'cfg(not(windows))'.dependencies]
+# Unpacking the static Linux FFmpeg build (.tar.xz), in pure Rust.
+lzma-rs = "0.3"
+tar = "0.4"

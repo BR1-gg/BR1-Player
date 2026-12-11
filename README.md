@@ -43,6 +43,14 @@ It is a portable Windows app with no account, no cloud library and no installer.
   dashboard and the panels inside it, its own minimize/maximize/close controls
   next to the settings gear, and a player that shows the cover beside the song
   (or across the whole player, if you prefer).
+- **A real Windows music player** — BR1 Player registers itself with Windows
+  on start (for your user only, no admin rights): it shows up in **Open with**
+  for MP3, FLAC, WAV, OGG, M4A and the other audio types, and in **Settings →
+  Apps → Default apps**, where you can make it your music player. Opening a
+  song plays it straight away. While it plays, Windows knows: the song, artist
+  and cover show in the volume flyout and on the lock screen, the keyboard
+  media keys work, and apps that list the running media players see BR1
+  Player and can play, pause, skip and seek it.
 - **Keep it local** — your music, settings and playback stay on your computer.
   No account and no cloud library.
 

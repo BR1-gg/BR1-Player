@@ -748,19 +748,18 @@ impl Config {
 }
 
 pub fn default_library_root() -> PathBuf {
-    let base = std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
+    let base = crate::platform::home().unwrap_or_else(|| PathBuf::from("."));
     base.join("Music").join("BR1 Player")
 }
 
-/// The player's own folder under `%APPDATA%`, e.g. `…\BR1 Player`.
+/// The player's own settings folder: `%APPDATA%\BR1 Player` on Windows,
+/// `~/.config/BR1 Player` on Linux (see `platform::config_base`).
 ///
 /// Older versions used `DefPlayer`; that folder is renamed in place the
 /// first time this function runs, so settings, playlists, layouts and the
 /// first-run marker move along with it instead of being re-created.
 pub fn appdata_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("APPDATA")?;
+    let base = crate::platform::config_base()?;
     let dir = PathBuf::from(&base).join("BR1 Player");
     let legacy = PathBuf::from(&base).join("DefPlayer");
 

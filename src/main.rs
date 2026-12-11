@@ -7,8 +7,12 @@ mod deps;
 mod download;
 mod glass;
 mod library;
+#[cfg(windows)]
+mod media_session;
 mod mini_player;
+mod platform;
 mod queue;
+mod shell_register;
 mod spatial;
 mod theme;
 #[cfg(windows)]
@@ -67,6 +71,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    // Opening a song from Explorer ("Open with", or a double click once BR1
+    // Player is the default) passes its path: play it straight away.
+    if paths.iter().any(|path| path.is_file() && library::is_audio(path)) {
+        autoplay = true;
+    }
+
+    // List BR1 Player in Windows as a music player ("Open with" and
+    // Settings → Default apps). Debug builds skip it so `cargo run` does
+    // not point the associations at target\debug.
+    #[cfg(not(debug_assertions))]
+    shell_register::register();
+
     // Before any window exists: a fixed taskbar identity, so the taskbar
     // button takes the window's own logo (see window_shape::set_app_id).
     window_shape::set_app_id();
@@ -102,6 +118,9 @@ struct App {
     proxy: Option<winit::event_loop::EventLoopProxy<()>>,
     #[cfg(windows)]
     tray: Option<tray::Tray>,
+    /// The Windows media session, so Windows and other apps see what plays.
+    #[cfg(windows)]
+    media: Option<media_session::MediaSession>,
     /// The mini player opened from the tray icon, while it is open.
     mini: Option<mini_player::MiniPlayer>,
     /// When the mini player last closed: a click on the tray icon that
@@ -135,6 +154,8 @@ impl App {
             proxy: None,
             #[cfg(windows)]
             tray: None,
+            #[cfg(windows)]
+            media: None,
             mini: None,
             mini_closed_at: None,
             mini_closed_kind: None,
@@ -154,6 +175,26 @@ impl App {
             window.set_minimized(false);
             window.focus_window();
             window.request_redraw();
+        }
+    }
+
+    /// Carries out presses on the Windows media controls (media keys, volume
+    /// flyout, other apps) and tells Windows what is playing.
+    #[cfg(windows)]
+    fn handle_media_session(&mut self) {
+        let (Some(media), Some(player)) = (self.media.as_mut(), self.player.as_mut()) else {
+            return;
+        };
+        let commands = media.poll(&player.now_playing());
+        let pressed = !commands.is_empty();
+        for command in commands {
+            player.remote(command);
+        }
+        media.sync(&player.now_playing(), player.now_playing_art());
+        if pressed {
+            if let Some(window) = &self.window {
+                window.request_redraw();
+            }
         }
     }
 
@@ -539,7 +580,7 @@ impl ApplicationHandler for App {
 
         #[cfg(windows)]
         if let Some(proxy) = self.proxy.clone() {
-            self.tray = match tray::Tray::new(proxy) {
+            self.tray = match tray::Tray::new(proxy.clone()) {
                 Ok(tray) => {
                     config::audit("tray icon ready");
                     eprintln!("tray icon ready");
@@ -548,6 +589,18 @@ impl ApplicationHandler for App {
                 Err(err) => {
                     config::audit(&format!("tray icon unavailable: {err}"));
                     eprintln!("tray icon unavailable: {err}");
+                    None
+                }
+            };
+
+            self.media = match media_session::MediaSession::new(&window, proxy) {
+                Ok(media) => {
+                    config::audit("media session ready");
+                    Some(media)
+                }
+                Err(err) => {
+                    config::audit(&format!("media session unavailable: {err}"));
+                    eprintln!("media session unavailable: {err}");
                     None
                 }
             };
@@ -614,6 +667,8 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(windows)]
         self.handle_tray(event_loop);
+        #[cfg(windows)]
+        self.handle_media_session();
         if self.exit_requested {
             event_loop.exit();
             return;
@@ -1147,9 +1202,20 @@ fn with_app_icon(
     attributes.with_window_icon(small).with_taskbar_icon(large)
 }
 
+/// Linux has no exe resources: the logo is built in from `assets/icon.png`
+/// and scaled down to a 256 px window icon (shown by the dock / taskbar and
+/// the window switcher).
 #[cfg(not(windows))]
 fn with_app_icon(
     attributes: winit::window::WindowAttributes,
 ) -> winit::window::WindowAttributes {
-    attributes
+    static ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+    let icon = image::load_from_memory(ICON_PNG).ok().and_then(|image| {
+        let rgba = image
+            .resize(256, 256, image::imageops::FilterType::Triangle)
+            .to_rgba8();
+        let (width, height) = rgba.dimensions();
+        winit::window::Icon::from_rgba(rgba.into_raw(), width, height).ok()
+    });
+    attributes.with_window_icon(icon)
 }

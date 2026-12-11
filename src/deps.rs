@@ -21,12 +21,22 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Executable name, label shown in the loading screen and download weight in MB.
+/// Executable name, label shown in the loading screen and download weight in
+/// MB. Row 0 is yt-dlp, 1 spotdl, 2 FFmpeg on every platform.
+#[cfg(windows)]
 const TOOLS: [(&str, &str, f32); 3] = [
     ("yt-dlp.exe", "yt-dlp", 24.0),
     ("spotdl.exe", "spotdl", 47.0),
     ("ffmpeg.exe", "FFmpeg", 115.0),
 ];
+#[cfg(not(windows))]
+const TOOLS: [(&str, &str, f32); 3] = [
+    ("yt-dlp", "yt-dlp", 34.0),
+    ("spotdl", "spotdl", 47.0),
+    ("ffmpeg", "FFmpeg", 120.0),
+];
+/// The tool's program name without `.exe`, for looking it up on `PATH`.
+const TOOL_NAMES: [&str; 3] = ["yt-dlp", "spotdl", "ffmpeg"];
 
 /// Row used by the HRTF downloads in the loading screen.
 const HRTF_ROW: usize = TOOLS.len();
@@ -54,13 +64,29 @@ const HRTF_ASSETS: [(&str, &str, f32, &str); 2] = [
     ),
 ];
 
-const YT_DLP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
 const SPOTDL_RELEASE_API: &str =
     "https://api.github.com/repos/spotDL/spotify-downloader/releases/latest";
+
+#[cfg(windows)]
+const YT_DLP_URL: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
 /// Used when the GitHub API cannot be reached (rate limit, offline proxy, ...).
+#[cfg(windows)]
 const SPOTDL_FALLBACK_URL: &str =
     "https://github.com/spotDL/spotify-downloader/releases/download/v4.6.0/spotdl-4.6.0-win32.exe";
+#[cfg(windows)]
 const FFMPEG_URL: &str = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
+
+/// yt-dlp's self-contained Linux build (no Python needed).
+#[cfg(not(windows))]
+const YT_DLP_URL: &str =
+    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux";
+#[cfg(not(windows))]
+const SPOTDL_FALLBACK_URL: &str =
+    "https://github.com/spotDL/spotify-downloader/releases/download/v4.6.0/spotdl-4.6.0-linux";
+/// Static 64-bit Linux FFmpeg (bin/ffmpeg and bin/ffprobe in a .tar.xz).
+#[cfg(not(windows))]
+const FFMPEG_URL: &str =
+    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz";
 
 /// Progress report from the installer thread.
 pub enum Event {
@@ -81,11 +107,20 @@ pub fn missing_tools() -> Vec<usize> {
         Some(dir) => TOOLS
             .iter()
             .enumerate()
-            .filter(|(_, (file, _, _))| !dir.join(file).is_file())
+            .filter(|(index, (file, _, _))| {
+                !dir.join(file).is_file() && !on_system_path(*index)
+            })
             .map(|(index, _)| index)
             .collect(),
-        None => (0..TOOLS.len()).collect(),
+        None => (0..TOOLS.len())
+            .filter(|index| !on_system_path(*index))
+            .collect(),
     }
+}
+
+/// On Linux a tool installed with the package manager counts as present.
+fn on_system_path(index: usize) -> bool {
+    !cfg!(windows) && crate::platform::on_path(TOOL_NAMES[index]).is_some()
 }
 
 /// True when every download tool is already in place.
@@ -186,8 +221,8 @@ pub fn target_dir() -> PathBuf {
             candidates.push(parent.join("bin"));
         }
     }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        candidates.push(PathBuf::from(local).join("BR1 Player").join("bin"));
+    if let Some(local) = crate::platform::data_base() {
+        candidates.push(local.join("BR1 Player").join("bin"));
     }
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("bin"));
@@ -236,9 +271,9 @@ fn run(sender: &Sender<Event>) -> Result<(), String> {
         let span = TOOLS[index].2 / total;
         let (file, label, _) = TOOLS[index];
 
-        match file {
-            "ffmpeg.exe" => install_ffmpeg(&agent, &dir, sender, index, done_weight, span)?,
-            "spotdl.exe" => {
+        match index {
+            2 => install_ffmpeg(&agent, &dir, sender, index, done_weight, span)?,
+            1 => {
                 let url = spotdl_url(&agent).unwrap_or_else(|| SPOTDL_FALLBACK_URL.to_string());
                 download_file(
                     &agent,
@@ -415,6 +450,7 @@ fn download_file(
     }
 
     replace_file(&temporary, &target)?;
+    crate::platform::make_executable(&target);
     let _ = sender.send(Event::Progress {
         tool,
         status: format!("{label} installed"),
@@ -432,7 +468,7 @@ fn install_ffmpeg(
     base: f32,
     span: f32,
 ) -> Result<(), String> {
-    let archive = dir.join(".ffmpeg-setup.zip");
+    let archive = dir.join(".ffmpeg-setup.download");
     let _ = fs::remove_file(&archive);
 
     let mut response = agent
@@ -503,6 +539,7 @@ fn install_ffmpeg(
     Ok(())
 }
 
+#[cfg(windows)]
 fn unpack_ffmpeg(archive: &Path, dir: &Path) -> Result<(), String> {
     let file = File::open(archive).map_err(|err| format!("Cannot read the FFmpeg zip: {err}"))?;
     let mut zip = zip::ZipArchive::new(file)
@@ -544,6 +581,69 @@ fn unpack_ffmpeg(archive: &Path, dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+
+/// Linux FFmpeg comes as a static build in a .tar.xz: decompress it to a
+/// temporary .tar next to it, then keep only `bin/ffmpeg` and `bin/ffprobe`
+/// and mark them executable.
+#[cfg(not(windows))]
+fn unpack_ffmpeg(archive: &Path, dir: &Path) -> Result<(), String> {
+    let tar_path = dir.join(".ffmpeg-setup.tar");
+    {
+        let input = File::open(archive)
+            .map_err(|err| format!("Cannot read the FFmpeg archive: {err}"))?;
+        let mut input = std::io::BufReader::new(input);
+        let output = File::create(&tar_path)
+            .map_err(|err| format!("Cannot unpack FFmpeg: {err}"))?;
+        let mut output = std::io::BufWriter::new(output);
+        lzma_rs::xz_decompress(&mut input, &mut output)
+            .map_err(|err| format!("The FFmpeg download is not a valid .tar.xz: {err}"))?;
+        output
+            .flush()
+            .map_err(|err| format!("Cannot unpack FFmpeg: {err}"))?;
+    }
+
+    let result = (|| {
+        let file = File::open(&tar_path)
+            .map_err(|err| format!("Cannot read the FFmpeg archive: {err}"))?;
+        let mut tar = tar::Archive::new(file);
+        let mut stored: Vec<&str> = Vec::new();
+        let entries = tar
+            .entries()
+            .map_err(|err| format!("The FFmpeg archive is damaged: {err}"))?;
+        for entry in entries {
+            let mut entry = entry.map_err(|err| format!("The FFmpeg archive is damaged: {err}"))?;
+            let name = entry
+                .path()
+                .map(|path| path.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            let target = if name.ends_with("/bin/ffmpeg") {
+                "ffmpeg"
+            } else if name.ends_with("/bin/ffprobe") {
+                "ffprobe"
+            } else {
+                continue;
+            };
+            let path = dir.join(format!(".{target}.unpack"));
+            let mut out =
+                File::create(&path).map_err(|err| format!("Cannot unpack {target}: {err}"))?;
+            std::io::copy(&mut entry, &mut out)
+                .map_err(|err| format!("Cannot unpack {target}: {err}"))?;
+            out.flush().ok();
+            drop(out);
+            let final_path = dir.join(target);
+            replace_file(&path, &final_path)?;
+            crate::platform::make_executable(&final_path);
+            stored.push(target);
+        }
+        if !stored.contains(&"ffmpeg") {
+            return Err("The FFmpeg archive did not contain ffmpeg.".to_string());
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_file(&tar_path);
+    result
+}
+
 /// Resolves the current spotDL Windows build from the GitHub release metadata.
 fn spotdl_url(agent: &ureq::Agent) -> Option<String> {
     let body = agent
@@ -556,7 +656,8 @@ fn spotdl_url(agent: &ureq::Agent) -> Option<String> {
     spotdl_asset(&body)
 }
 
-/// Picks the Windows executable out of a GitHub release API payload.
+/// Picks this platform's spotDL build (the Windows .exe, or the Linux
+/// binary) out of a GitHub release API payload.
 fn spotdl_asset(body: &str) -> Option<String> {
     let mut found = None;
     for part in body.split("\"browser_download_url\"").skip(1) {
@@ -569,11 +670,16 @@ fn spotdl_asset(body: &str) -> Option<String> {
         };
         let url = &rest[..end];
         let lower = url.to_lowercase();
-        if lower.ends_with(".exe") && lower.contains("win") {
-            found = Some(url.to_string());
-            if lower.contains("win32") || lower.contains("win64") {
-                break;
+        if cfg!(windows) {
+            if lower.ends_with(".exe") && lower.contains("win") {
+                found = Some(url.to_string());
+                if lower.contains("win32") || lower.contains("win64") {
+                    break;
+                }
             }
+        } else if lower.contains("linux") && !lower.contains("arm") && !lower.contains("aarch64") {
+            found = Some(url.to_string());
+            break;
         }
     }
     found
@@ -644,7 +750,7 @@ mod tests {
     }
 
     #[test]
-    fn picks_the_windows_spotdl_asset() {
+    fn picks_this_platforms_spotdl_asset() {
         let json = r#"{
             "assets": [
                 { "name": "spotDL", "browser_download_url": "https://example.com/spotDL" },
@@ -654,10 +760,12 @@ mod tests {
             ]
         }"#;
 
-        assert_eq!(
-            spotdl_asset(json).as_deref(),
-            Some("https://example.com/spotdl-4.6.0-win32.exe")
-        );
+        let expected = if cfg!(windows) {
+            "https://example.com/spotdl-4.6.0-win32.exe"
+        } else {
+            "https://example.com/spotdl-4.6.0-linux"
+        };
+        assert_eq!(spotdl_asset(json).as_deref(), Some(expected));
         assert_eq!(spotdl_asset(r#"{"assets": []}"#), None);
     }
 

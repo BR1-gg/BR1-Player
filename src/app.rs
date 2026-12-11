@@ -260,6 +260,8 @@ pub struct PlayerApp {
     status_at: Option<Instant>,
     scroll_to_current: bool,
     autoplay: bool,
+    /// The song passed on the command line, played first once it is loaded.
+    open_track: Option<PathBuf>,
     download_url: String,
     download_focus: bool,
     download_log_open: bool,
@@ -407,6 +409,10 @@ impl PlayerApp {
         let installing = deps::needs_first_run() || !deps::assets_ready();
         let saved_ui = config.ui.clone();
 
+        let open_track_arg: Option<PathBuf> = initial_paths
+            .iter()
+            .find(|path| path.is_file() && library::is_audio(path))
+            .cloned();
         let mut app = Self {
             view: if installing {
                 View::Installing
@@ -441,6 +447,7 @@ impl PlayerApp {
             status_at: Some(Instant::now()),
             scroll_to_current: false,
             autoplay,
+            open_track: open_track_arg,
             download_url: String::new(),
             download_focus: open_downloads,
             download_log_open: false,
@@ -934,6 +941,17 @@ impl PlayerApp {
         }
     }
 
+    /// Index of the track at `path`, matching however the path is spelled.
+    fn track_index(&self, path: &std::path::Path) -> Option<usize> {
+        let wanted = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        self.tracks.iter().position(|track| {
+            track.path == path
+                || std::fs::canonicalize(&track.path)
+                    .map(|known| known == wanted)
+                    .unwrap_or(false)
+        })
+    }
+
     fn start_scan(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
@@ -983,7 +1001,14 @@ impl PlayerApp {
 
                     if self.autoplay && self.current.is_none() && !self.visible.is_empty() {
                         self.autoplay = false;
-                        self.play_index(self.visible[0]);
+                        // A song opened from Explorer plays itself, not the
+                        // first track of the library.
+                        let index = self
+                            .open_track
+                            .take()
+                            .and_then(|path| self.track_index(&path))
+                            .unwrap_or(self.visible[0]);
+                        self.play_index(index);
                     }
                 }
             }
@@ -1688,7 +1713,7 @@ impl PlayerApp {
         child.add_space(3.0);
         child.label(
             egui::RichText::new(
-                "First run only: BR1 Player downloads the tools it uses to find, convert and tag music, plus two measured KEMAR HRTF sets for binaural headphone audio. They are stored in bin/ and %APPDATA%\\BR1 Player\\hrtf and reused every time after that.",
+                "First run only: BR1 Player downloads the tools it uses to find, convert and tag music, plus two measured KEMAR HRTF sets for binaural headphone audio. They are stored in the player's own folders and reused every time after that.",
             )
             .size(12.5)
             .color(theme.muted()),
@@ -8268,8 +8293,14 @@ impl PlayerApp {
         self.track().and_then(|track| track.thumb.as_ref())
     }
 
-    /// Playback commands from outside the main window (tray menu and mini
-    /// player).
+    /// The current song's embedded picture (JPEG/PNG bytes), for the
+    /// Windows media session.
+    pub fn now_playing_art(&self) -> Option<&[u8]> {
+        self.track().and_then(|track| track.art.as_deref())
+    }
+
+    /// Playback commands from outside the main window (tray menu, mini
+    /// player and the Windows media controls).
     pub fn remote(&mut self, command: RemoteCommand) {
         match command {
             RemoteCommand::TogglePlay => self.toggle_play(),

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=BR1 Player
+GenericName=Music Player
+Comment=Music player with playlist downloads, a 10-band equalizer, a live visualizer and binaural spatial audio
+Exec=br1-player %F
+Icon=br1-player
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+MimeType=audio/mpeg;audio/flac;audio/x-flac;audio/wav;audio/x-wav;audio/ogg;audio/mp4;audio/aac;audio/x-m4a;
+StartupWMClass=br1_player
