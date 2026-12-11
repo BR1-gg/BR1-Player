@@ -24,7 +24,7 @@ jobs:
           set -o pipefail
           if ! cargo test --locked 2>&1 | tee test.log; then
             # Put the failures in an annotation, readable without signing in.
-            msg=$(grep -E -A6 "panicked at|^error|^---- " test.log | head -100 | sed -e 's/%/%25/g' | sed -e ':a;N;$!ba;s/\n/%0A/g')
+            msg=$( { grep -E -A6 "panicked at|^error|^---- " test.log | head -60; echo "--- last lines ---"; tail -25 test.log; } | tr -d "\r" | sed -e 's/%/%25/g' | sed -e ':a;N;$!ba;s/\n/%0A/g')
             echo "::error title=Tests::$msg"
             exit 1
           fi
@@ -55,7 +55,7 @@ jobs:
           set -o pipefail
           if ! cargo test --locked 2>&1 | tee test.log; then
             # Put the failures in an annotation, readable without signing in.
-            msg=$(grep -E -A6 "panicked at|^error|^---- " test.log | head -100 | sed -e 's/%/%25/g' | sed -e ':a;N;$!ba;s/\n/%0A/g')
+            msg=$( { grep -E -A6 "panicked at|^error|^---- " test.log | head -60; echo "--- last lines ---"; tail -25 test.log; } | tr -d "\r" | sed -e 's/%/%25/g' | sed -e ':a;N;$!ba;s/\n/%0A/g')
             echo "::error title=Tests::$msg"
             exit 1
           fi
