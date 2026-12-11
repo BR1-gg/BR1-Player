@@ -448,7 +448,7 @@ dependencies = [
 
 [[package]]
 name = "br1_player"
-version = "0.5.2"
+version = "0.6.0"
 dependencies = [
  "egui",
  "egui-pop-phosphor",

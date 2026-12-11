@@ -1,6 +1,6 @@
 # BR1 Player
 
-A polished desktop music player for Windows with playlist downloads, a real
+A polished desktop music player for Windows and Linux with playlist downloads, a real
 10-band equalizer, a live visualizer and true binaural spatial audio.
 
 ![BR1 Player — Aurora dashboard](screenshots/01-aurora-dashboard.png)
@@ -9,7 +9,8 @@ A polished desktop music player for Windows with playlist downloads, a real
 
 BR1 Player is a local-first music player. Keep your music in folders, build
 playlists from those folders, or download playlists from YouTube and Spotify.
-It is a portable Windows app with no account, no cloud library and no installer.
+It is a portable app for Windows and Linux with no account, no cloud library
+and no installer.
 
 ## What you can do
 
@@ -83,7 +84,12 @@ It is a portable Windows app with no account, no cloud library and no installer.
 ## Getting started
 
 1. Download the latest release from the **Releases** page.
-2. Unzip the folder and run `BR1 Player.exe` on Windows 10 or 11 (64-bit).
+2. Start it:
+   - **Windows 10 or 11 (64-bit):** unzip `BR1-Player-<version>.zip` and run
+     `BR1 Player.exe`.
+   - **Linux (x86_64):** unpack `BR1-Player-<version>-linux-x86_64.tar.gz` and
+     run `./br1-player`, or run `./install.sh` once to add BR1 Player to your
+     app menu (it installs for your user only, no root needed).
 3. On the first start, BR1 Player automatically downloads its music tools and
    two measured KEMAR headphone profiles. There is nothing to install by hand,
    and this setup only happens once. Later starts use what is already there.
@@ -91,11 +97,19 @@ It is a portable Windows app with no account, no cloud library and no installer.
 If a first-run download is interrupted, open **Settings → Downloads →
 Download missing files** and it will fetch only what is missing.
 
+On Linux, settings live in `~/.config/BR1 Player` and the tools in
+`~/.local/share/BR1 Player/bin`. If yt-dlp, spotDL or FFmpeg are already
+installed with your package manager, BR1 Player uses those instead of
+downloading its own copy. Linux needs the usual desktop libraries (ALSA, GTK 3,
+Vulkan or OpenGL drivers), which every desktop distribution already has.
+
 ## Good to know
 
 - The screenshots use a demo library of made-up songs.
 - The player works offline; an internet connection is only needed for downloads
   and the first-run setup.
+- The tray icon, the Windows media controls and "Open with" registration are
+  Windows-only for now; everything else works the same on Linux.
 - Windows 11 puts new tray icons behind the **^** arrow next to the clock. Drag
   the BR1 logo onto the taskbar, or turn it on under Settings → Personalization
   → Taskbar → Other system tray icons, to keep it visible.
