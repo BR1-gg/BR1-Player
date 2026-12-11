@@ -2903,6 +2903,7 @@ impl PlayerApp {
         // wheel-only: the bars are hidden.
         let avail = ui.available_size();
         let scroll_rect = ui.available_rect_before_wrap();
+        let fade_start = painted_shape_count(ui);
         if avail.x > avail.y {
             egui::ScrollArea::horizontal()
                 .auto_shrink([false, false])
@@ -3199,40 +3200,9 @@ impl PlayerApp {
             });
         }
 
-        // The songs blur out into shadow as they near the border instead of
-        // a straight cut. Mostly very subtle; only the last few pixels
-        // deepen, so almost no content is lost.
-        if avail.x > avail.y {
-            let fade = 26.0_f32;
-            let left_band = Rect::from_min_size(
-                scroll_rect.min,
-                vec2(fade.min(scroll_rect.width()), scroll_rect.height()),
-            );
-            paint_edge_fade(ui.painter(), left_band, true, false);
-            let right_band = Rect::from_min_max(
-                pos2(
-                    (scroll_rect.right() - fade).max(scroll_rect.left()),
-                    scroll_rect.top(),
-                ),
-                scroll_rect.max,
-            );
-            paint_edge_fade(ui.painter(), right_band, true, true);
-        } else {
-            let fade = 22.0_f32;
-            let top_band = Rect::from_min_size(
-                scroll_rect.min,
-                vec2(scroll_rect.width(), fade.min(scroll_rect.height())),
-            );
-            paint_edge_fade(ui.painter(), top_band, false, false);
-            let bottom_band = Rect::from_min_max(
-                pos2(
-                    scroll_rect.left(),
-                    (scroll_rect.bottom() - fade).max(scroll_rect.top()),
-                ),
-                scroll_rect.max,
-            );
-            paint_edge_fade(ui.painter(), bottom_band, false, true);
-        }
+        // Like the design: the songs dissolve into the panel near the edges
+        // instead of being cut off.
+        fade_list_edges(ui, fade_start, scroll_rect, avail.x > avail.y);
 
         self.scroll_to_current = scroll_to_current;
         if let Some(index) = clicked {
@@ -3288,6 +3258,7 @@ impl PlayerApp {
         let available_w = ui.available_width();
         let available_h = ui.available_height();
         let scroll_rect = ui.available_rect_before_wrap();
+        let fade_start = painted_shape_count(ui);
 
         // A landscape box scrolls sideways as a single card strip; a portrait
         // box wraps the cards into a grid that scrolls with the wheel. The
@@ -3358,39 +3329,8 @@ impl PlayerApp {
                 });
         }
 
-        // Covers blur out into shadow as they near the border instead of a
-        // straight cut. Kept subtle so most of the content stays visible.
-        if wide {
-            let fade = 26.0_f32;
-            let left_band = Rect::from_min_size(
-                scroll_rect.min,
-                vec2(fade.min(scroll_rect.width()), scroll_rect.height()),
-            );
-            paint_edge_fade(ui.painter(), left_band, true, false);
-            let right_band = Rect::from_min_max(
-                pos2(
-                    (scroll_rect.right() - fade).max(scroll_rect.left()),
-                    scroll_rect.top(),
-                ),
-                scroll_rect.max,
-            );
-            paint_edge_fade(ui.painter(), right_band, true, true);
-        } else {
-            let fade = 22.0_f32;
-            let top_band = Rect::from_min_size(
-                scroll_rect.min,
-                vec2(scroll_rect.width(), fade.min(scroll_rect.height())),
-            );
-            paint_edge_fade(ui.painter(), top_band, false, false);
-            let bottom_band = Rect::from_min_max(
-                pos2(
-                    scroll_rect.left(),
-                    (scroll_rect.bottom() - fade).max(scroll_rect.top()),
-                ),
-                scroll_rect.max,
-            );
-            paint_edge_fade(ui.painter(), bottom_band, false, true);
-        }
+        // Like the design: the covers dissolve into the panel near the edges.
+        fade_list_edges(ui, fade_start, scroll_rect, wide);
 
         if let Some(playlist) = selected {
             self.activate_playlist(playlist);
@@ -8903,63 +8843,152 @@ fn playlist_option_row(
 /// pixels at the edge deepen enough to hide the clip. `edge_on_low_side`
 /// picks whether the border sits at the band's low (left/top) or high
 /// (right/bottom) end.
-fn paint_edge_fade(painter: &egui::Painter, band: Rect, horizontal: bool, edge_on_low_side: bool) {
-    let thickness = if horizontal {
-        band.width()
-    } else {
-        band.height()
-    };
-    if thickness <= 1.0 {
+/// How far in from a list's edge its contents fade out, like the design.
+const LIST_FADE: f32 = 34.0;
+
+/// Number of shapes painted so far on `ui`'s layer: pass it to
+/// `fade_list_edges` to fade everything painted after this point.
+fn painted_shape_count(ui: &Ui) -> usize {
+    let layer = ui.layer_id();
+    ui.ctx()
+        .graphics(|graphics| graphics.get(layer).map(|list| list.next_idx().0))
+        .unwrap_or(0)
+}
+
+/// Makes the shapes painted since `from` dissolve into the panel near the
+/// edges of `viewport` (left/right for a horizontal strip, top/bottom for
+/// a list), like the CSS fade mask in the design. The shapes are turned
+/// into triangles, the triangles are cut along the fade zone, and every
+/// corner gets the opacity of where it sits, so even a large cover card
+/// fades gradually across its last `LIST_FADE` points instead of vanishing
+/// at once. Works over any panel surface, glass included.
+fn fade_list_edges(ui: &Ui, from: usize, viewport: Rect, horizontal: bool) {
+    let ctx = ui.ctx();
+    let layer = ui.layer_id();
+    let shapes: Vec<egui::epaint::ClippedShape> = ctx.graphics(|graphics| {
+        graphics
+            .get(layer)
+            .map(|list| list.all_entries().skip(from).cloned().collect())
+            .unwrap_or_default()
+    });
+    if shapes.is_empty() {
         return;
     }
-
-    let outer = (thickness * 0.4).min(9.0);
-    let strong = Color32::from_black_alpha(105);
-    let mid = Color32::from_black_alpha(40);
-
-    let (edge_strip, inner_strip) = if horizontal {
-        if edge_on_low_side {
-            let split = band.right() - outer;
-            (
-                Rect::from_min_max(pos2(split, band.top()), band.max),
-                Rect::from_min_max(band.min, pos2(split, band.bottom())),
-            )
-        } else {
-            let split = band.left() + outer;
-            (
-                Rect::from_min_size(band.min, vec2(outer, band.height())),
-                Rect::from_min_max(pos2(split, band.top()), band.max),
-            )
-        }
-    } else if edge_on_low_side {
-        let split = band.bottom() - outer;
-        (
-            Rect::from_min_max(pos2(band.left(), split), band.max),
-            Rect::from_min_max(band.min, pos2(band.right(), split)),
-        )
+    let count = shapes.len();
+    let (low, high) = if horizontal {
+        (viewport.left(), viewport.right())
     } else {
-        let split = band.top() + outer;
-        (
-            Rect::from_min_size(band.min, vec2(band.width(), outer)),
-            Rect::from_min_max(pos2(band.left(), split), band.max),
-        )
+        (viewport.top(), viewport.bottom())
+    };
+    // Cuts at the edges, through the fade zones (so the smooth curve is
+    // followed closely) and where the zones end.
+    let mut cuts = Vec::new();
+    for step in 0..=4 {
+        let offset = LIST_FADE * step as f32 / 4.0;
+        cuts.push(low + offset);
+        cuts.push(high - offset);
+    }
+
+    let primitives = ctx.tessellate(shapes, ctx.pixels_per_point());
+    let mut faded = Vec::with_capacity(primitives.len());
+    for primitive in primitives {
+        let egui::epaint::Primitive::Mesh(mut mesh) = primitive.primitive else {
+            continue;
+        };
+        for &cut in &cuts {
+            mesh = split_mesh(&mesh, horizontal, cut);
+        }
+        for vertex in &mut mesh.vertices {
+            let position = if horizontal { vertex.pos.x } else { vertex.pos.y };
+            let t = ((position - low).min(high - position) / LIST_FADE).clamp(0.0, 1.0);
+            if t < 1.0 {
+                let opacity = t * t * (3.0 - 2.0 * t);
+                vertex.color = vertex.color.gamma_multiply(opacity);
+            }
+        }
+        faded.push((primitive.clip_rect, egui::Shape::mesh(mesh)));
+    }
+
+    ctx.graphics_mut(|graphics| {
+        let list = graphics.entry(layer);
+        for index in 0..count {
+            let slot = egui::layers::ShapeIdx(from + index);
+            match faded.get(index) {
+                Some((clip, shape)) => list.set(slot, *clip, shape.clone()),
+                None => list.reset_shape(slot),
+            }
+        }
+    });
+}
+
+/// Cuts every triangle of `mesh` that crosses the line `x = cut` (or
+/// `y = cut` when `horizontal` is false) into pieces that each lie on one
+/// side, interpolating position, texture coordinate and colour.
+fn split_mesh(mesh: &egui::Mesh, horizontal: bool, cut: f32) -> egui::Mesh {
+    use egui::epaint::Vertex;
+    let coord = |vertex: &Vertex| if horizontal { vertex.pos.x } else { vertex.pos.y };
+    let lerp_vertex = |a: &Vertex, b: &Vertex| {
+        let (ca, cb) = (coord(a), coord(b));
+        let t = if (cb - ca).abs() < f32::EPSILON { 0.0 } else { (cut - ca) / (cb - ca) };
+        let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+        Vertex {
+            pos: a.pos + (b.pos - a.pos) * t,
+            uv: a.uv + (b.uv - a.uv) * t,
+            color: Color32::from_rgba_premultiplied(
+                mix(a.color.r(), b.color.r()),
+                mix(a.color.g(), b.color.g()),
+                mix(a.color.b(), b.color.b()),
+                mix(a.color.a(), b.color.a()),
+            ),
+        }
     };
 
-    if horizontal {
-        if edge_on_low_side {
-            theme::gradient_rect(painter, edge_strip, 0.0, mid, strong, 0.0);
-            theme::gradient_rect(painter, inner_strip, 0.0, Color32::TRANSPARENT, mid, 0.0);
-        } else {
-            theme::gradient_rect(painter, edge_strip, 0.0, strong, mid, 0.0);
-            theme::gradient_rect(painter, inner_strip, 0.0, mid, Color32::TRANSPARENT, 0.0);
+    let mut out = egui::Mesh::with_texture(mesh.texture_id);
+    let push_polygon = |polygon: &[Vertex], out: &mut egui::Mesh| {
+        if polygon.len() < 3 {
+            return;
         }
-    } else if edge_on_low_side {
-        theme::gradient_rect(painter, edge_strip, 0.0, mid, strong, 90.0);
-        theme::gradient_rect(painter, inner_strip, 0.0, Color32::TRANSPARENT, mid, 90.0);
-    } else {
-        theme::gradient_rect(painter, edge_strip, 0.0, strong, mid, 90.0);
-        theme::gradient_rect(painter, inner_strip, 0.0, mid, Color32::TRANSPARENT, 90.0);
+        let base = out.vertices.len() as u32;
+        out.vertices.extend_from_slice(polygon);
+        for index in 1..polygon.len() as u32 - 1 {
+            out.add_triangle(base, base + index, base + index + 1);
+        }
+    };
+
+    for triangle in mesh.indices.chunks_exact(3) {
+        let corners = [
+            mesh.vertices[triangle[0] as usize],
+            mesh.vertices[triangle[1] as usize],
+            mesh.vertices[triangle[2] as usize],
+        ];
+        let below = corners.iter().filter(|vertex| coord(vertex) < cut).count();
+        if below == 0 || below == 3 {
+            push_polygon(&corners, &mut out);
+            continue;
+        }
+        // Split the triangle into the part before and after the cut.
+        let mut before: Vec<Vertex> = Vec::with_capacity(4);
+        let mut after: Vec<Vertex> = Vec::with_capacity(4);
+        for index in 0..3 {
+            let current = &corners[index];
+            let next = &corners[(index + 1) % 3];
+            let current_before = coord(current) < cut;
+            let next_before = coord(next) < cut;
+            if current_before {
+                before.push(*current);
+            } else {
+                after.push(*current);
+            }
+            if current_before != next_before {
+                let crossing = lerp_vertex(current, next);
+                before.push(crossing);
+                after.push(crossing);
+            }
+        }
+        push_polygon(&before, &mut out);
+        push_polygon(&after, &mut out);
     }
+    out
 }
 
 #[cfg(test)]
