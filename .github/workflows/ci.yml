@@ -19,7 +19,15 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Test
-        run: cargo test --locked
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! cargo test --locked 2>&1 | tee test.log; then
+            # Put the failures in an annotation, readable without signing in.
+            msg=$(grep -E -A6 "panicked at|^error|^---- " test.log | head -100 | sed -e 's/%/%25/g' | sed -e ':a;N;$!ba;s/\n/%0A/g')
+            echo "::error title=Tests::$msg"
+            exit 1
+          fi
 
       - name: Release build
         run: cargo build --release --locked
@@ -42,7 +50,15 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Test
-        run: cargo test --locked
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! cargo test --locked 2>&1 | tee test.log; then
+            # Put the failures in an annotation, readable without signing in.
+            msg=$(grep -E -A6 "panicked at|^error|^---- " test.log | head -100 | sed -e 's/%/%25/g' | sed -e ':a;N;$!ba;s/\n/%0A/g')
+            echo "::error title=Tests::$msg"
+            exit 1
+          fi
 
       - name: Release build
         run: cargo build --release --locked
