@@ -822,10 +822,17 @@ mod tests {
 
     #[test]
     fn streams_child_output_and_reports_exit_code() {
-        let shell = std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string());
+        let (shell, flag) = if cfg!(windows) {
+            (
+                std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string()),
+                "/C",
+            )
+        } else {
+            ("/bin/sh".to_string(), "-c")
+        };
         let handle = spawn(
             PathBuf::from(shell),
-            vec!["/C".to_string(), "echo hello-from-child".to_string()],
+            vec![flag.to_string(), "echo hello-from-child".to_string()],
             None,
             None,
         )
