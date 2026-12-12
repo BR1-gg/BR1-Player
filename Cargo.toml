@@ -3,8 +3,16 @@ name = "br1_player"
 version = "0.6.0"
 edition = "2021"
 rust-version = "1.99"
-description = "BR1 Player - desktop music player with playlist downloads"
+description = "BR1 Player - music player for Windows, Linux and Android with playlist downloads"
 license = "MIT"
+
+# The Android app is this library, loaded by the APK's NativeActivity
+# (see src/android.rs and android/). On Windows and Linux it is empty: the
+# app there is the normal binary, src/main.rs.
+[lib]
+name = "br1_player_android"
+path = "src/android.rs"
+crate-type = ["cdylib"]
 
 [dependencies]
 egui = { version = "0.37.0", features = ["default_fonts"] }
@@ -18,8 +26,6 @@ rodio = "0.22.2"
 sofar = "0.4.0"
 lofty = "0.22.4"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "bmp", "webp"] }
-rfd = "0.15.4"
-ureq = { version = "3.5", default-features = false, features = ["native-tls"] }
 zip = { version = "9.5", default-features = false, features = ["deflate"] }
 # Phosphor icon fonts (maintained fork of egui-phosphor for egui 0.37).
 egui-pop-phosphor = { version = "0.15", default-features = false, features = ["regular", "fill"] }
@@ -44,3 +50,16 @@ windows = { version = "0.62", features = [
 # Unpacking the static Linux FFmpeg build (.tar.xz), in pure Rust.
 lzma-rs = "0.3"
 tar = "0.4"
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+# System file and folder dialogs (Android has none for native apps).
+rfd = "0.15.4"
+ureq = { version = "3.5", default-features = false, features = ["native-tls"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# The Android activity (NativeActivity, no Java code of our own).
+winit = { version = "0.30", features = ["android-native-activity"] }
+# Android has no system TLS library for native code: rustls instead.
+ureq = { version = "3.5", default-features = false, features = ["rustls"] }
+# Asking for the music permission (a Java call into the activity).
+jni = "0.21"

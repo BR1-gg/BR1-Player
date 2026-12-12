@@ -368,11 +368,16 @@ The files are used locally by BR1 Player for binaural headphone rendering.
     let _ = fs::write(dir.join("ATTRIBUTION.txt"), text);
 }
 
-/// HTTP client used for every download. Native TLS keeps the build free of a
-/// bundled certificate stack and uses the platform store on Windows.
+/// HTTP client used for every download. Native TLS keeps the desktop build
+/// free of a bundled certificate stack and uses the system store; Android
+/// has no system TLS library for native code, so it uses rustls there.
 fn agent() -> ureq::Agent {
+    #[cfg(not(target_os = "android"))]
+    let provider = ureq::tls::TlsProvider::NativeTls;
+    #[cfg(target_os = "android")]
+    let provider = ureq::tls::TlsProvider::Rustls;
     let tls = ureq::tls::TlsConfig::builder()
-        .provider(ureq::tls::TlsProvider::NativeTls)
+        .provider(provider)
         .build();
 
     ureq::Agent::new_with_config(

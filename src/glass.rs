@@ -64,11 +64,20 @@ pub struct GlassSpec {
 
 thread_local! {
     static SPECS: RefCell<Vec<GlassSpec>> = const { RefCell::new(Vec::new()) };
+    /// Area glass is cut to while it is set: the phone dashboard scrolls its
+    /// components inside a fixed frame, and glass must not spill over it.
+    static CLIP: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
 }
 
 /// Clear the per-frame glass list before running egui.
 pub fn begin_frame() {
     SPECS.with(|specs| specs.borrow_mut().clear());
+    CLIP.with(|clip| clip.set(None));
+}
+
+/// Cut the glass recorded from now on to `clip` (`None` stops cutting).
+pub fn set_clip(clip: Option<Rect>) {
+    CLIP.with(|cell| cell.set(clip));
 }
 
 /// Take the glass surfaces recorded during the egui pass.
@@ -123,6 +132,11 @@ fn record(
     if !theme.real_glass || !enabled(theme, slot) {
         return;
     }
+    let rect = match CLIP.with(|cell| cell.get()) {
+        Some(clip) if !clip.intersects(rect) => return,
+        Some(clip) => rect.intersect(clip),
+        None => rect,
+    };
     let spec = GlassSpec {
         rect,
         shape,

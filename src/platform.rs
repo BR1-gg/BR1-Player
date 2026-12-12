@@ -8,8 +8,22 @@
 //! | tools | `%LOCALAPPDATA%\BR1 Player\bin` | `$XDG_DATA_HOME/BR1 Player/bin` (`~/.local/share`) |
 //! | home | `%USERPROFILE%` | `$HOME` |
 //! | yt-dlp | `yt-dlp.exe` | `yt-dlp` |
+//!
+//! On Android, settings and data live in the app's private storage and the
+//! music library in shared storage (`/sdcard/Music`).
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// The app's private storage on Android (settings, HRTF sets, covers), set
+/// once at start-up from the activity. Unset on desktop.
+static ANDROID_DATA: OnceLock<PathBuf> = OnceLock::new();
+
+/// Records the Android app's private storage folder (see `ANDROID_DATA`).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub fn set_android_data(dir: PathBuf) {
+    let _ = ANDROID_DATA.set(dir);
+}
 
 /// File name of a program: `name.exe` on Windows, `name` elsewhere.
 pub fn exe(name: &str) -> String {
@@ -20,8 +34,17 @@ pub fn exe(name: &str) -> String {
     }
 }
 
-/// The user's home folder.
+/// The user's home folder. On Android: the phone's shared storage
+/// (`/sdcard`), where the Music folder is.
 pub fn home() -> Option<PathBuf> {
+    if cfg!(target_os = "android") {
+        return Some(
+            std::env::var_os("EXTERNAL_STORAGE")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/storage/emulated/0")),
+        );
+    }
     let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     std::env::var_os(key)
         .filter(|value| !value.is_empty())
@@ -30,6 +53,9 @@ pub fn home() -> Option<PathBuf> {
 
 /// Base folder for settings (the app adds `BR1 Player` itself).
 pub fn config_base() -> Option<PathBuf> {
+    if let Some(dir) = ANDROID_DATA.get() {
+        return Some(dir.clone());
+    }
     if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)
     } else {
@@ -43,6 +69,9 @@ pub fn config_base() -> Option<PathBuf> {
 /// Base folder for downloaded data such as the tools (the app adds
 /// `BR1 Player` itself).
 pub fn data_base() -> Option<PathBuf> {
+    if let Some(dir) = ANDROID_DATA.get() {
+        return Some(dir.clone());
+    }
     if cfg!(windows) {
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
     } else {
