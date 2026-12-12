@@ -1,6 +1,6 @@
 # BR1 Player
 
-A polished desktop music player for Windows and Linux with playlist downloads, a real
+A polished music player for Windows, Linux and Android with playlist downloads, a real
 10-band equalizer, a live visualizer and true binaural spatial audio.
 
 ![BR1 Player — Aurora dashboard](screenshots/01-aurora-dashboard.png)
@@ -90,6 +90,9 @@ and no installer.
    - **Linux (x86_64):** unpack `BR1-Player-<version>-linux-x86_64.tar.gz` and
      run `./br1-player`, or run `./install.sh` once to add BR1 Player to your
      app menu (it installs for your user only, no root needed).
+   - **Android 8.0 or later (64-bit ARM, beta):** download
+     `BR1-Player-<version>-android-arm64.apk` on the phone and open it. Android
+     asks once to allow installing from your browser or file manager.
 3. On the first start, BR1 Player automatically downloads its music tools and
    two measured KEMAR headphone profiles. There is nothing to install by hand,
    and this setup only happens once. Later starts use what is already there.
@@ -102,6 +105,21 @@ On Linux, settings live in `~/.config/BR1 Player` and the tools in
 installed with your package manager, BR1 Player uses those instead of
 downloading its own copy. Linux needs the usual desktop libraries (ALSA, GTK 3,
 Vulkan or OpenGL drivers), which every desktop distribution already has.
+
+### Android (beta)
+
+The Android app is the same player in a phone layout: the dashboard sits in a
+fixed frame and its components scroll inside it, in a fixed order. **+** shows
+or hides components; Liquid Glass, the visualizer, the equalizer, spatial audio
+and the themes all work as on the desktop.
+
+- It plays the music in the phone's **Music** folder and asks for access to
+  it on the first start.
+- The downloader and the video background are not on Android yet: both use
+  yt-dlp, spotDL and FFmpeg as separate programs, which Android apps cannot
+  run.
+- The APK is signed with a test key, so it installs by hand but is not on the
+  Play Store.
 
 ## Good to know
 
