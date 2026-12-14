@@ -381,6 +381,8 @@ pub struct PlayerApp {
     pub mobile: bool,
     /// The in-app file browser, while it is open (phone layout).
     file_browser: Option<crate::file_browser::FileBrowser>,
+    /// The background Adjust screen is open.
+    background_editor_open: bool,
     /// A pick for the phone's own file picker, for `main.rs` to start
     /// (Android: background photo and video).
     system_pick: Option<PickPurpose>,
@@ -570,6 +572,7 @@ impl PlayerApp {
             custom_frame: false,
             mobile: false,
             file_browser: None,
+            background_editor_open: false,
             system_pick: None,
             system_pick_waiting: None,
             safe_top: 0.0,
@@ -1073,6 +1076,10 @@ impl PlayerApp {
             Ok("music") => PickPurpose::AddFiles,
             Ok("folder") => PickPurpose::LibraryFolder,
             Ok("photo") => PickPurpose::BackgroundPhoto,
+            Ok("adjust") => {
+                self.background_editor_open = true;
+                return;
+            }
             _ => return,
         };
         self.request_pick(purpose);
@@ -1120,6 +1127,8 @@ impl PlayerApp {
             PickPurpose::SetupFolder => self.library_root = paths.remove(0),
             PickPurpose::BackgroundPhoto => {
                 self.config.ui.background_image = Some(paths.remove(0));
+                self.config.ui.background_focus = [0.5, 0.5];
+                self.config.ui.background_zoom = 1.0;
                 self.config.ui.background_video = None;
                 self.background_loaded = None;
                 self.video_error = None;
@@ -1127,6 +1136,8 @@ impl PlayerApp {
             }
             PickPurpose::BackgroundVideo => {
                 self.config.ui.background_video = Some(paths.remove(0));
+                self.config.ui.background_focus = [0.5, 0.5];
+                self.config.ui.background_zoom = 1.0;
                 self.config.ui.background_image = None;
                 self.background_loaded = None;
                 self.video_error = None;
@@ -2159,12 +2170,12 @@ impl PlayerApp {
     }
 
     fn ensure_background(&mut self, ctx: &egui::Context) {
-        const SOURCE_W: u32 = 1_920;
-        const SOURCE_H: u32 = 1_080;
+        // The photo keeps its own shape (longest side at most this); the
+        // frame crops it once, where `background_focus` / `_zoom` say.
+        const SOURCE_MAX: u32 = 1_920;
         // Blur is computed on a small copy and then scaled back up by the GPU;
         // that keeps the slider responsive even for 4K photos.
-        const BLUR_W: u32 = 240;
-        const BLUR_H: u32 = 135;
+        const BLUR_MAX: u32 = 240;
 
         let path_changed = self.background_loaded != self.config.ui.background_image;
         let target_blur = self.config.ui.background_blur.clamp(0.0, 1.0);
@@ -2188,13 +2199,12 @@ impl PlayerApp {
             self.background_source = match &self.config.ui.background_image {
                 Some(path) => match image::open(path) {
                     Ok(image) => Some(
-                        image
-                            .resize_to_fill(
-                                SOURCE_W,
-                                SOURCE_H,
-                                image::imageops::FilterType::Triangle,
-                            )
-                            .to_rgba8(),
+                        if image.width().max(image.height()) > SOURCE_MAX {
+                            image.resize(SOURCE_MAX, SOURCE_MAX, image::imageops::FilterType::Triangle)
+                        } else {
+                            image
+                        }
+                        .to_rgba8(),
                     ),
                     Err(error) => {
                         self.notice(format!("Background photo: {error}"), true);
@@ -2213,21 +2223,185 @@ impl PlayerApp {
                     source.as_raw(),
                 )
             } else {
+                let shrink = BLUR_MAX as f32 / source.width().max(source.height()).max(1) as f32;
+                let blur_w = ((source.width() as f32 * shrink).round() as u32).max(1);
+                let blur_h = ((source.height() as f32 * shrink).round() as u32).max(1);
                 let mut small = image::imageops::resize(
                     source,
-                    BLUR_W,
-                    BLUR_H,
+                    blur_w,
+                    blur_h,
                     image::imageops::FilterType::Triangle,
                 );
                 // 8 px at the small scale is roughly 64 px on the dashboard.
                 small = image::imageops::blur(&small, target_blur * 8.0);
                 egui::ColorImage::from_rgba_unmultiplied(
-                    [BLUR_W as usize, BLUR_H as usize],
+                    [blur_w as usize, blur_h as usize],
                     small.as_raw(),
                 )
             };
             ctx.load_texture("background-photo", color, TextureOptions::LINEAR)
         });
+    }
+
+    /// The Adjust screen for the background photo or video: the whole picture
+    /// fitted in a box, with the part that fills the dashboard frame lit up.
+    /// Drag the picture to move that part, ZOOM to show less of it.
+    fn background_editor(&mut self, ctx: &egui::Context) {
+        if !self.background_editor_open {
+            return;
+        }
+        let texture = self
+            .video
+            .texture()
+            .or(self.background_tex.as_ref())
+            .cloned();
+        let screen = ctx.content_rect();
+        let frame = self.layout_rects(screen).1;
+        let card = if self.mobile {
+            frame
+        } else {
+            Rect::from_center_size(
+                screen.center(),
+                vec2((screen.width() * 0.7).min(640.0), (screen.height() * 0.85).min(660.0)),
+            )
+        };
+        let theme = self.theme;
+        let mut focus = self.config.ui.background_focus;
+        let mut zoom = self.config.ui.background_zoom;
+        let mut done = false;
+        let mut reset = false;
+
+        egui::Area::new(Id::unique("background-editor"))
+            .order(egui::Order::Tooltip)
+            .fade_in(false)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (backdrop, _) = ui.allocate_exact_size(screen.size(), Sense::click_and_drag());
+                let painter = ui.painter();
+                painter.rect_filled(backdrop, 0.0, Color32::from_black_alpha(170));
+                let radius = theme.radius + FRAME_GAP;
+                painter.rect_filled(
+                    card,
+                    radius,
+                    theme::lerp_color(Color32::from_rgb(12, 11, 18), theme.accent_a, 0.07),
+                );
+                painter.rect_stroke(
+                    card,
+                    radius,
+                    Stroke::new(1.0, Color32::from_white_alpha(30)),
+                    egui::StrokeKind::Inside,
+                );
+
+                let inner = card.shrink(16.0);
+                let mut child = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(inner)
+                        .layout(Layout::top_down(Align::Min))
+                        .id_salt("background-editor-content"),
+                );
+                child.set_clip_rect(inner);
+                child.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                Self::style_settings_controls(&mut child, &theme);
+                let ui = &mut child;
+
+                let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+                ui.painter().text(
+                    pos2(head.left(), head.center().y),
+                    Align2::LEFT_CENTER,
+                    "Choose the part to show",
+                    FontId::proportional(16.0),
+                    theme.text(),
+                );
+                ui.label(
+                    egui::RichText::new("Drag the picture to move the lit area; ZOOM shows less of it.")
+                        .size(11.5)
+                        .color(theme.faint()),
+                );
+
+                // The picture, fitted in what is left above the controls.
+                let controls = 44.0 + 40.0 + 16.0;
+                let area_height = (ui.available_height() - controls).max(80.0);
+                let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), area_height), Sense::hover());
+                match &texture {
+                    Some(texture) => {
+                        let size = texture.size_vec2();
+                        let fit = (area.width() / size.x).min(area.height() / size.y);
+                        let picture = Rect::from_center_size(area.center(), size * fit);
+                        let painter = ui.painter();
+                        painter.image(
+                            texture.id(),
+                            picture,
+                            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+
+                        // Drag anywhere on the picture to move the lit area.
+                        let drag = ui.interact(picture, ui.scope_id().with("background-drag"), Sense::drag());
+                        if drag.dragged() {
+                            let delta = drag.drag_delta();
+                            focus[0] += delta.x / picture.width();
+                            focus[1] += delta.y / picture.height();
+                        }
+
+                        let visible = theme::texture_uv_focus(size, frame.size(), focus, zoom);
+                        // Keep the stored focus where it is drawn (inside the picture).
+                        focus = [visible.center().x, visible.center().y];
+                        let lit = Rect::from_min_max(
+                            picture.min + visible.min.to_vec2() * picture.size(),
+                            picture.min + visible.max.to_vec2() * picture.size(),
+                        );
+                        let shade = Color32::from_black_alpha(150);
+                        let painter = ui.painter();
+                        for part in [
+                            Rect::from_min_max(picture.min, pos2(picture.max.x, lit.min.y)),
+                            Rect::from_min_max(pos2(picture.min.x, lit.max.y), picture.max),
+                            Rect::from_min_max(pos2(picture.min.x, lit.min.y), pos2(lit.min.x, lit.max.y)),
+                            Rect::from_min_max(pos2(lit.max.x, lit.min.y), pos2(picture.max.x, lit.max.y)),
+                        ] {
+                            if part.width() > 0.0 && part.height() > 0.0 {
+                                painter.rect_filled(part, 0.0, shade);
+                            }
+                        }
+                        painter.rect_stroke(
+                            lit,
+                            6.0,
+                            Stroke::new(2.0, Color32::WHITE),
+                            egui::StrokeKind::Outside,
+                        );
+                    }
+                    None => {
+                        ui.painter().text(
+                            area.center(),
+                            Align2::CENTER_CENTER,
+                            "The picture is still loading…",
+                            FontId::proportional(12.5),
+                            theme.muted(),
+                        );
+                    }
+                }
+
+                ui.add(ui::ValueSlider::new(&mut zoom, 1.0..=4.0).text("Zoom"));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if ui::pill_button_sized(ui, 120.0, "Reset", false, &theme, GlassSlot::SettingsControl).clicked() {
+                        reset = true;
+                    }
+                    if ui::pill_button_sized(ui, 140.0, "Done", true, &theme, GlassSlot::SettingsControl).clicked() {
+                        done = true;
+                    }
+                });
+            });
+
+        if reset {
+            focus = [0.5, 0.5];
+            zoom = 1.0;
+        }
+        self.config.ui.background_focus = [focus[0].clamp(0.0, 1.0), focus[1].clamp(0.0, 1.0)];
+        self.config.ui.background_zoom = zoom.clamp(1.0, 4.0);
+        if done {
+            self.background_editor_open = false;
+            self.save_config();
+        }
     }
 
     fn choose_background(&mut self) {
@@ -7689,6 +7863,24 @@ impl PlayerApp {
                     clear_photo = ui::chip_button(ui, "REMOVE PHOTO", false, width, theme, GlassSlot::SettingsControl)
                         .clicked();
                 }
+                if (has_photo || has_video)
+                    && ui::chip_button(ui, "ADJUST", false, width, theme, GlassSlot::SettingsControl)
+                        .clicked()
+                {
+                    self.background_editor_open = true;
+                }
+                // While a picked file is copied in, and what the phone's
+                // video decoder says (it shows why a video does not play).
+                let note = if self.system_pick_waiting.is_some() {
+                    "Importing the file…".to_string()
+                } else if has_video {
+                    self.video.status()
+                } else {
+                    String::new()
+                };
+                if !note.is_empty() {
+                    ui.label(egui::RichText::new(note).size(10.5).color(theme.faint()));
+                }
             });
         });
         if clear_photo {
@@ -8833,6 +9025,10 @@ impl PlayerApp {
     /// Background content: the backdrop and dashboard frame/artwork that the
     /// real glass refracts. Painted into the root (Background) layer.
     pub fn draw_background(&mut self, ui: &mut egui::Ui) {
+        // Which part of the photo / video fills the frame: straight from the
+        // settings, so the Adjust screen moves it live.
+        self.theme.background_focus = self.config.ui.background_focus;
+        self.theme.background_zoom = self.config.ui.background_zoom;
         let theme = self.theme;
         let rect = ui.max_rect();
         let time = ui.input(|input| input.time);
@@ -8967,6 +9163,8 @@ impl PlayerApp {
                 self.theme.real_glass = real_capable;
                 self.theme.liquid.enabled = self.config.ui.liquid.enabled;
             });
+
+        self.background_editor(ctx);
 
         // The in-app file browser, over everything (Settings included).
         if self.file_browser.is_some() {

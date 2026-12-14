@@ -30,7 +30,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub struct VideoBackground {
     path: Option<PathBuf>,
     texture: Option<TextureHandle>,
-    receiver: Option<Receiver<Vec<u8>>>,
+    /// Decoded frames: width, height and RGBA bytes.
+    receiver: Option<Receiver<(usize, usize, Vec<u8>)>>,
     stop: Arc<AtomicBool>,
     pid: Option<u32>,
     has_frame: bool,
@@ -40,6 +41,8 @@ pub struct VideoBackground {
     died: Arc<AtomicBool>,
     /// Last ffmpeg stderr text, used to explain a failed decode.
     stderr_log: Arc<Mutex<String>>,
+    /// What the decoder is doing, in a few words (Android), for Settings.
+    status: Arc<Mutex<String>>,
     /// Blur strength currently baked into the ffmpeg filter chain.
     blur: f32,
     /// Debounced target used while the user drags the blur slider.
@@ -65,6 +68,7 @@ impl VideoBackground {
             error: None,
             died: Arc::new(AtomicBool::new(false)),
             stderr_log: Arc::new(Mutex::new(String::new())),
+            status: Arc::new(Mutex::new(String::new())),
             blur: 0.0,
             pending_blur: 0.0,
             blur_changed_at: Instant::now(),
@@ -160,7 +164,7 @@ impl VideoBackground {
             }
         }
 
-        let Some(frame) = latest else {
+        let Some((width, height, frame)) = latest else {
             return false;
         };
 
@@ -168,7 +172,7 @@ impl VideoBackground {
             return false;
         };
 
-        let image = ColorImage::from_rgba_unmultiplied([WIDTH, HEIGHT], &frame);
+        let image = ColorImage::from_rgba_unmultiplied([width, height], &frame);
         texture.set(image, TextureOptions::LINEAR);
         self.has_frame = true;
         true
@@ -184,6 +188,12 @@ impl VideoBackground {
 
     pub fn is_running(&self) -> bool {
         self.receiver.is_some()
+    }
+
+    /// What the video decoder reports (Android), e.g. "Playing 640x1138 ·
+    /// 120 frames"; empty when there is nothing to say.
+    pub fn status(&self) -> String {
+        self.status.lock().map(|text| text.clone()).unwrap_or_default()
     }
 
     fn start(&mut self, path: &Path, blur: f32, ctx: &egui::Context) {
@@ -267,7 +277,7 @@ impl VideoBackground {
         let stop = self.stop.clone();
         let died = self.died.clone();
         let stderr_log = self.stderr_log.clone();
-        let (sender, receiver) = sync_channel::<Vec<u8>>(2);
+        let (sender, receiver) = sync_channel::<(usize, usize, Vec<u8>)>(2);
         self.receiver = Some(receiver);
 
         // Pre-create the texture so the first frame has a destination.
@@ -284,7 +294,7 @@ impl VideoBackground {
                 }
                 match stdout.read_exact(&mut buffer) {
                     Ok(()) => {
-                        if sender.send(buffer.clone()).is_err() {
+                        if sender.send((WIDTH, HEIGHT, buffer.clone())).is_err() {
                             break;
                         }
                     }
@@ -325,10 +335,12 @@ impl VideoBackground {
         self.pending_blur = blur;
         self.blur_changed_at = Instant::now();
 
+        self.status = Arc::new(Mutex::new("Starting the phone's video decoder…".to_string()));
         let stop = self.stop.clone();
         let died = self.died.clone();
         let log = self.stderr_log.clone();
-        let (sender, receiver) = sync_channel::<Vec<u8>>(2);
+        let status = self.status.clone();
+        let (sender, receiver) = sync_channel::<(usize, usize, Vec<u8>)>(2);
         self.receiver = Some(receiver);
         let blank = vec![0u8; FRAME_BYTES];
         let image = ColorImage::from_rgba_unmultiplied([WIDTH, HEIGHT], &blank);
@@ -336,7 +348,12 @@ impl VideoBackground {
 
         let path = path.to_path_buf();
         thread::spawn(move || {
-            let result = crate::android_video::decode_loop(&path, WIDTH, HEIGHT, blur, sender, &stop);
+            let result = crate::android_video::decode_loop(&path, WIDTH.max(HEIGHT), blur, sender, &stop, &status);
+            if let Err(error) = &result {
+                if let Ok(mut text) = status.lock() {
+                    *text = format!("Video error: {error}");
+                }
+            }
             if let Err(error) = result {
                 if let Ok(mut sink) = log.lock() {
                     *sink = error;

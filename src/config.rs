@@ -560,6 +560,11 @@ pub struct UiConfig {
     pub background_video: Option<PathBuf>,
     /// How much the background photo/video is darkened (0..1).
     pub background_dim: f32,
+    /// Which part of the background photo or video shows: the centre of the
+    /// visible area, as a fraction of the picture (0.5, 0.5 = the middle).
+    pub background_focus: [f32; 2],
+    /// How far the background is zoomed in past "just fills the frame" (1..4).
+    pub background_zoom: f32,
     /// How strongly the background photo/video is blurred (0..1).
     pub background_blur: f32,
     pub panels: [PanelRect; PANEL_COUNT],
@@ -654,6 +659,8 @@ impl Default for UiConfig {
             background_image: None,
             background_video: None,
             background_dim: 0.0,
+            background_focus: [0.5, 0.5],
+            background_zoom: 1.0,
             background_blur: 0.0,
             // Panels sit on the 24 x 12 dashboard grid (see app.rs, Cells),
             // as exact cell fractions: song list 5 columns, player 12,
@@ -1002,6 +1009,17 @@ fn load_from_with(path: &Path, migrate_design: bool) -> Option<Config> {
                 } else {
                     Some(PathBuf::from(value))
                 };
+            }
+            "ui_background_focus" => {
+                let mut parts = value.split(',').map(|part| part.trim().parse::<f32>());
+                if let (Some(Ok(x)), Some(Ok(y))) = (parts.next(), parts.next()) {
+                    ui.background_focus = [x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)];
+                }
+            }
+            "ui_background_zoom" => {
+                if let Ok(parsed) = value.parse::<f32>() {
+                    ui.background_zoom = parsed.clamp(1.0, 4.0);
+                }
             }
             "ui_background_dim" => {
                 if let Ok(parsed) = value.parse::<f32>() {
@@ -1354,6 +1372,12 @@ pub fn save_to(path: &Path, config: &Config) {
     let _ = writeln!(text, "ui_track_sort={}", ui.track_sort.key());
     let _ = writeln!(text, "ui_player_art={}", ui.player_layout.key());
     let _ = writeln!(text, "ui_visualizer_style={}", ui.visualizer_style.key());
+    let _ = writeln!(
+        text,
+        "ui_background_focus={:.4},{:.4}",
+        ui.background_focus[0], ui.background_focus[1]
+    );
+    let _ = writeln!(text, "ui_background_zoom={:.3}", ui.background_zoom);
     let mobile_panels: Vec<&str> = ui
         .mobile_panels
         .iter()
@@ -1661,6 +1685,8 @@ pub fn apply_layout(target: &mut UiConfig, from: &UiConfig) {
     target.background_image = from.background_image.clone();
     target.background_video = from.background_video.clone();
     target.background_dim = from.background_dim;
+    target.background_focus = from.background_focus;
+    target.background_zoom = from.background_zoom;
     target.background_blur = from.background_blur;
     target.component_gap = from.component_gap;
     target.panels = from.panels;

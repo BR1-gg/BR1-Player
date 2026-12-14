@@ -24,6 +24,10 @@ pub struct Theme {
     pub panel_border_width: f32,
     pub background_color: Color32,
     pub background_dim: f32,
+    /// Which part of the background picture shows, and how zoomed in (see
+    /// `UiConfig::background_focus`).
+    pub background_focus: [f32; 2],
+    pub background_zoom: f32,
     /// Liquid-glass material, appearance and target selection.
     pub liquid: GlassConfig,
     /// True when the wgpu liquid-rust backend is active. The egui painter then
@@ -56,6 +60,8 @@ impl Theme {
                 ui.background_color[2],
             ),
             background_dim: ui.background_dim,
+            background_focus: ui.background_focus,
+            background_zoom: ui.background_zoom,
             liquid: ui.liquid,
             real_glass: false,
             foreground_only: false,
@@ -456,7 +462,12 @@ pub fn paint_dashboard_frame(
             rect,
             radius,
             texture,
-            texture_uv(texture.size_vec2(), rect.size()),
+            texture_uv_focus(
+                texture.size_vec2(),
+                rect.size(),
+                theme.background_focus,
+                theme.background_zoom,
+            ),
         );
         painter.rect_filled(
             rect,
@@ -704,6 +715,35 @@ fn paint_pill_inner(
         Stroke::new(1.0_f32, border),
         StrokeKind::Inside,
     );
+}
+
+/// The part of a texture that fills `target` without stretching: the
+/// largest area of the target's shape, made `zoom` times smaller and centred
+/// on `focus` (texture fractions), kept inside the picture.
+pub fn texture_uv_focus(texture: egui::Vec2, target: egui::Vec2, focus: [f32; 2], zoom: f32) -> Rect {
+    let (width, height) = visible_fraction(texture, target, zoom);
+    let cx = focus[0].clamp(width * 0.5, 1.0 - width * 0.5);
+    let cy = focus[1].clamp(height * 0.5, 1.0 - height * 0.5);
+    Rect::from_min_max(
+        pos2(cx - width * 0.5, cy - height * 0.5),
+        pos2(cx + width * 0.5, cy + height * 0.5),
+    )
+}
+
+/// Width and height (texture fractions) of what fills `target` at `zoom`.
+pub fn visible_fraction(texture: egui::Vec2, target: egui::Vec2, zoom: f32) -> (f32, f32) {
+    if texture.x <= 0.0 || texture.y <= 0.0 || target.x <= 0.0 || target.y <= 0.0 {
+        return (1.0, 1.0);
+    }
+    let texture_aspect = texture.x / texture.y;
+    let target_aspect = target.x / target.y;
+    let (width, height) = if texture_aspect > target_aspect {
+        (target_aspect / texture_aspect, 1.0)
+    } else {
+        (1.0, texture_aspect / target_aspect)
+    };
+    let zoom = zoom.clamp(1.0, 4.0);
+    (width / zoom, height / zoom)
 }
 
 pub fn texture_uv(texture: egui::Vec2, target: egui::Vec2) -> Rect {

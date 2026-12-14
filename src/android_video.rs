@@ -1,8 +1,9 @@
 //! Background video on Android, where FFmpeg cannot run: the phone's own
 //! decoder. MediaExtractor reads the file, MediaCodec decodes it into an
-//! ImageReader, and each frame (YUV 4:2:0) is turned into RGBA here, cropped
-//! to fill and scaled to the background size, at the video's own pace, looping
-//! forever. A blur is a small frame scaled back up, like the desktop path.
+//! ImageReader, and each frame (YUV 4:2:0) is turned into RGBA here at the
+//! video's own shape (longest side at most `max_side`; the frame crops it,
+//! where the user chose), at the video's own pace, looping forever. A blur is
+//! a small frame scaled back up, like the desktop path.
 
 use std::ffi::{CStr, CString};
 use std::os::fd::AsRawFd;
@@ -10,6 +11,7 @@ use std::path::Path;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -64,15 +66,23 @@ fn ok(status: sys::media_status_t, what: &str) -> Result<(), String> {
     }
 }
 
-/// Decodes `path` in a loop until `stop`, sending `width` x `height` RGBA
-/// frames. Returns why it could not play, if it could not.
+/// Writes what the decoder is doing, for the Settings screen.
+fn report(status: &Mutex<String>, text: String) {
+    if let Ok(mut current) = status.lock() {
+        *current = text;
+    }
+}
+
+/// Decodes `path` in a loop until `stop`, sending RGBA frames (width,
+/// height, bytes) no larger than `max_side`. Returns why it could not play,
+/// if it could not.
 pub fn decode_loop(
     path: &Path,
-    width: usize,
-    height: usize,
+    max_side: usize,
     blur: f32,
-    frames: SyncSender<Vec<u8>>,
+    frames: SyncSender<(usize, usize, Vec<u8>)>,
     stop: &AtomicBool,
+    status: &Mutex<String>,
 ) -> Result<(), String> {
     let file = std::fs::File::open(path).map_err(|err| format!("cannot open the video: {err}"))?;
     let length = file.metadata().map(|meta| meta.len()).unwrap_or(0) as i64;
@@ -115,13 +125,16 @@ pub fn decode_loop(
             return Err("the video has no size".to_string());
         }
 
+        // The frames must be readable by the CPU (they are converted here);
+        // four buffers so the decoder never waits on the one being read.
         let mut reader_ptr = ptr::null_mut();
         ok(
-            sys::AImageReader_new(
+            sys::AImageReader_newWithUsage(
                 source_w,
                 source_h,
                 sys::AIMAGE_FORMATS::AIMAGE_FORMAT_YUV_420_888.0 as i32,
-                3,
+                sys::AHardwareBuffer_UsageFlags::AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN.0 as u64,
+                4,
                 &mut reader_ptr,
             ),
             "creating the frame reader",
@@ -140,6 +153,10 @@ pub fn decode_loop(
             "setting up the decoder",
         )?;
         ok(sys::AMediaCodec_start(codec.0), "starting the decoder")?;
+        report(status, format!("Decoding {mime} {source_w}×{source_h}…"));
+        let mut delivered = 0u64;
+        let mut released = 0u64;
+        let mut announced = Instant::now();
 
         // Output timing: real time follows the frames' own timestamps.
         let started = Instant::now();
@@ -228,6 +245,7 @@ pub fn decode_loop(
             if !wanted {
                 continue;
             }
+            released += 1;
             last_sent_pts = pts;
 
             // The frame reaches the reader shortly after it is released.
@@ -242,13 +260,23 @@ pub fn decode_loop(
                 thread::sleep(Duration::from_millis(2));
             }
             if !got {
+                if released >= 60 && delivered == 0 {
+                    return Err(format!(
+                        "the decoder ({mime}) gives no readable frames on this phone"
+                    ));
+                }
                 continue;
             }
             let image = Image(image_ptr);
-            if let Some(frame) = convert(&image, width, height, blur, &mut scratch) {
+            if let Some(frame) = convert(&image, max_side, blur, &mut scratch) {
                 // Never block: if the UI is behind (or in the background),
                 // this frame is simply dropped.
                 let _ = frames.try_send(frame);
+                delivered += 1;
+                if announced.elapsed() >= Duration::from_secs(1) {
+                    announced = Instant::now();
+                    report(status, format!("Playing {mime} {source_w}×{source_h} · {delivered} frames"));
+                }
             }
         }
         Ok(())
@@ -297,9 +325,10 @@ impl Plane {
     }
 }
 
-/// Turns a decoded frame into `width` x `height` RGBA, cropped to fill. With
-/// a blur, it is sampled into a smaller frame first and scaled back up.
-fn convert(image: &Image, width: usize, height: usize, blur: f32, scratch: &mut Vec<u8>) -> Option<Vec<u8>> {
+/// Turns a decoded frame into RGBA at its own shape, longest side at most
+/// `max_side`. With a blur, it is sampled into a smaller frame first and
+/// scaled back up.
+fn convert(image: &Image, max_side: usize, blur: f32, scratch: &mut Vec<u8>) -> Option<(usize, usize, Vec<u8>)> {
     // SAFETY: `image` is a live AImage; planes are read within their lengths.
     let (src_w, src_h, y, u, v) = unsafe {
         let (mut w, mut h) = (0, 0);
@@ -308,21 +337,23 @@ fn convert(image: &Image, width: usize, height: usize, blur: f32, scratch: &mut 
         (w.max(1) as usize, h.max(1) as usize, plane(image, 0)?, plane(image, 1)?, plane(image, 2)?)
     };
 
+    let fit = (max_side as f32 / src_w.max(src_h) as f32).min(1.0);
+    let width = ((src_w as f32 * fit) as usize).max(2) & !1;
+    let height = ((src_h as f32 * fit) as usize).max(2) & !1;
     let step = 1 + (blur.clamp(0.0, 1.0) * 7.0).round() as usize;
     let small_w = (width / step).max(1);
     let small_h = (height / step).max(1);
 
-    // Cover crop: the largest centred source area with the target's shape.
-    let scale = (small_w as f32 / src_w as f32).max(small_h as f32 / src_h as f32);
-    let crop_w = small_w as f32 / scale;
-    let crop_h = small_h as f32 / scale;
-    let x0 = (src_w as f32 - crop_w) * 0.5;
-    let y0 = (src_h as f32 - crop_h) * 0.5;
+    // The whole frame, scaled (no crop: the dashboard frame crops it).
+    let scale = small_w as f32 / src_w as f32;
+    let scale_y = small_h as f32 / src_h as f32;
+    let x0 = 0.0f32;
+    let y0 = 0.0f32;
 
     let small = if step == 1 { width * height * 4 } else { small_w * small_h * 4 };
     scratch.resize(small, 0);
     for ty in 0..small_h {
-        let sy = ((y0 + (ty as f32 + 0.5) / scale) as usize).min(src_h - 1);
+        let sy = ((y0 + (ty as f32 + 0.5) / scale_y) as usize).min(src_h - 1);
         for tx in 0..small_w {
             let sx = ((x0 + (tx as f32 + 0.5) / scale) as usize).min(src_w - 1);
             let c = y.at(sx, sy) as i32 - 16;
@@ -339,7 +370,7 @@ fn convert(image: &Image, width: usize, height: usize, blur: f32, scratch: &mut 
         }
     }
     if step == 1 {
-        return Some(scratch[..width * height * 4].to_vec());
+        return Some((width, height, scratch[..width * height * 4].to_vec()));
     }
 
     // Scale the small frame back up (bilinear), which blurs it.
@@ -364,5 +395,5 @@ fn convert(image: &Image, width: usize, height: usize, blur: f32, scratch: &mut 
             out[o + 3] = 255;
         }
     }
-    Some(out)
+    Some((width, height, out))
 }
