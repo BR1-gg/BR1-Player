@@ -65,12 +65,12 @@ const PANEL_KINDS: [PanelKind; 7] = [
 ];
 
 /// Order (top to bottom) and natural height (points) of the components in the
-/// phone layout: the player on top, the current playlist in the middle taking
-/// what is left (0.0 here), the playlists as a small strip at the bottom.
+/// phone layout: the current playlist on top taking what is left (0.0 here),
+/// a slim player under it, the playlists as a small strip at the bottom.
 const MOBILE_ORDER: [(PanelKind, f32); 7] = [
-    (PanelKind::Player, 262.0),
-    (PanelKind::Visualizer, 112.0),
     (PanelKind::CurrentPlaylist, 0.0),
+    (PanelKind::Visualizer, 112.0),
+    (PanelKind::Player, 206.0),
     (PanelKind::Equalizer, 178.0),
     (PanelKind::SpatialAudio, 214.0),
     (PanelKind::Downloader, 250.0),
@@ -2810,8 +2810,8 @@ impl PlayerApp {
 
     /// Phone dashboard (see `mobile`): the shown components stacked full width
     /// in a fixed order, sized to fill the frame exactly, so nothing scrolls
-    /// off screen: the player on top, the current playlist in the middle with
-    /// whatever height is left, the playlists as a small strip at the bottom.
+    /// off screen: the current playlist on top with whatever height is left,
+    /// a slim player under it, the playlists as a small strip at the bottom.
     /// When the shown components would not fit, all but the current playlist
     /// shrink together so it keeps at least `MOBILE_LIST_MIN`.
     fn mobile_dashboard(&mut self, ui: &mut Ui, frame: Rect) {
