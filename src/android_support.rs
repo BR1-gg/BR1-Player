@@ -101,3 +101,67 @@ fn bar_heights(app: &AndroidApp) -> jni::errors::Result<(i32, i32)> {
     };
     Ok((dimension("status_bar_height")?, dimension("navigation_bar_height")?))
 }
+
+/// What a system picker opened by `pick_media` ended with.
+pub enum Picked {
+    /// The file, copied into the app's own storage: (kind, path).
+    File(i32, String),
+    Cancelled,
+    Failed(String),
+}
+
+/// Opens the phone's own file picker (BR1Activity.pickMedia) for `mime`,
+/// e.g. "image/*". `kind` comes back with the result.
+pub fn pick_media(app: &AndroidApp, kind: i32, mime: &str) -> Result<(), String> {
+    call_activity(app, |env, activity| {
+        let mime = env.new_string(mime)?;
+        env.call_method(
+            activity,
+            "pickMedia",
+            "(ILjava/lang/String;)V",
+            &[JValue::Int(kind), JValue::Object(&mime)],
+        )?;
+        Ok(())
+    })
+    .map_err(|err| format!("could not open the file picker: {err}"))
+}
+
+/// The result of the picker, once it has one (the copy runs in the
+/// background, so this stays `None` for a moment after the pick).
+pub fn take_picked(app: &AndroidApp) -> Option<Picked> {
+    let text = call_activity(app, |env, activity| {
+        let value = env
+            .call_method(activity, "takePicked", "()Ljava/lang/String;", &[])?
+            .l()?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        let value = jni::objects::JString::from(value);
+        let text: String = env.get_string(&value)?.into();
+        Ok(Some(text))
+    })
+    .ok()??;
+    let mut parts = text.splitn(3, '\n');
+    let kind: i32 = parts.next()?.parse().ok()?;
+    let path = parts.next().unwrap_or_default().to_string();
+    let error = parts.next().unwrap_or_default().to_string();
+    Some(if !error.is_empty() {
+        Picked::Failed(error)
+    } else if path.is_empty() {
+        Picked::Cancelled
+    } else {
+        Picked::File(kind, path)
+    })
+}
+
+/// Runs `body` with a JNI environment and the activity object.
+fn call_activity<T>(
+    app: &AndroidApp,
+    body: impl FnOnce(&mut jni::JNIEnv, &JObject) -> jni::errors::Result<T>,
+) -> jni::errors::Result<T> {
+    // SAFETY: as in `request`.
+    let vm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr().cast()) }?;
+    let mut env = vm.attach_current_thread()?;
+    let activity = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
+    body(&mut env, &activity)
+}

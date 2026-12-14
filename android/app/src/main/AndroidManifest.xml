@@ -15,12 +15,12 @@
     <application
         android:label="BR1 Player"
         android:icon="@mipmap/ic_launcher"
-        android:hasCode="false"
         android:theme="@style/BR1Theme">
 
-        <!-- The whole app is the native library br1_player_android. -->
+        <!-- The app is the native library br1_player_android, run by a
+             NativeActivity that adds the system file picker (BR1Activity). -->
         <activity
-            android:name="android.app.NativeActivity"
+            android:name=".BR1Activity"
             android:exported="true"
             android:launchMode="singleTask"
             android:screenOrientation="portrait"

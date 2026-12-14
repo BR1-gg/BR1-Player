@@ -459,6 +459,7 @@ dependencies = [
  "liquid-rust",
  "lofty",
  "lzma-rs",
+ "ndk-sys",
  "pollster 1.0.1",
  "rfd",
  "rodio",

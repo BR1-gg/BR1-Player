@@ -381,6 +381,11 @@ pub struct PlayerApp {
     pub mobile: bool,
     /// The in-app file browser, while it is open (phone layout).
     file_browser: Option<crate::file_browser::FileBrowser>,
+    /// A pick for the phone's own file picker, for `main.rs` to start
+    /// (Android: background photo and video).
+    system_pick: Option<PickPurpose>,
+    /// What the open system picker is for, until its result arrives.
+    system_pick_waiting: Option<PickPurpose>,
     /// Space the system bars take at the top and bottom of the phone screen
     /// (points); the phone layout stays clear of it. Set by `main.rs`.
     pub safe_top: f32,
@@ -565,6 +570,8 @@ impl PlayerApp {
             custom_frame: false,
             mobile: false,
             file_browser: None,
+            system_pick: None,
+            system_pick_waiting: None,
             safe_top: 0.0,
             safe_bottom: 0.0,
             window_maximized: false,
@@ -1009,6 +1016,15 @@ impl PlayerApp {
     /// in-app file browser in the phone layout (Android has no dialog a
     /// native app can use). The result goes to `apply_pick` either way.
     fn request_pick(&mut self, purpose: PickPurpose) {
+        // Android: photos and videos come from the phone's own picker
+        // (Files, Photos, Drive...), which `main.rs` opens.
+        if cfg!(target_os = "android")
+            && matches!(purpose, PickPurpose::BackgroundPhoto | PickPurpose::BackgroundVideo)
+        {
+            self.system_pick = Some(purpose);
+            self.system_pick_waiting = Some(purpose);
+            return;
+        }
         if self.mobile {
             let root = crate::platform::home().unwrap_or_else(|| PathBuf::from("/"));
             self.file_browser = Some(crate::file_browser::FileBrowser::new(purpose, root));
@@ -1060,6 +1076,32 @@ impl PlayerApp {
             _ => return,
         };
         self.request_pick(purpose);
+    }
+
+    /// The system picker `main.rs` should open, once.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn take_system_pick_request(&mut self) -> Option<PickPurpose> {
+        self.system_pick.take()
+    }
+
+    /// True while a system picker is open or its file is being copied in.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn system_pick_pending(&self) -> bool {
+        self.system_pick_waiting.is_some()
+    }
+
+    /// How the system picker ended: the picked file, nothing (cancelled), or
+    /// why it failed.
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn system_pick_done(&mut self, outcome: Result<Option<PathBuf>, String>) {
+        let Some(purpose) = self.system_pick_waiting.take() else {
+            return;
+        };
+        match outcome {
+            Ok(Some(path)) => self.apply_pick(purpose, vec![path]),
+            Ok(None) => {}
+            Err(error) => self.notice(error, true),
+        }
     }
 
     /// Uses what a picker returned (see `request_pick`).
@@ -2355,6 +2397,10 @@ impl PlayerApp {
     }
 
     fn tick(&mut self, ctx: &egui::Context) {
+        // A picked file is copied in the background: look again soon.
+        if self.system_pick_waiting.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
         if self.audio.is_some() && self.is_playing() {
             let finished = self.audio.as_ref().map(|a| a.finished()).unwrap_or(false);
             if finished {
@@ -7631,15 +7677,7 @@ impl PlayerApp {
                 {
                     self.choose_background();
                 }
-                // Video backgrounds are decoded by FFmpeg, which an Android
-                // app cannot run: there is no video option there yet.
-                if cfg!(target_os = "android") {
-                    ui.label(
-                        egui::RichText::new("Video backgrounds are not on Android yet.")
-                            .size(10.5)
-                            .color(theme.faint()),
-                    );
-                } else if ui::chip_button(ui, "CHOOSE VIDEO", has_video, width, theme, GlassSlot::SettingsControl)
+                if ui::chip_button(ui, "CHOOSE VIDEO", has_video, width, theme, GlassSlot::SettingsControl)
                     .clicked()
                 {
                     self.choose_background_video();

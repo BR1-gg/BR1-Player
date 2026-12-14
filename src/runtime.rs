@@ -1,6 +1,8 @@
 mod app;
 #[cfg(target_os = "android")]
 mod android_support;
+#[cfg(target_os = "android")]
+mod android_video;
 mod audio;
 mod config;
 mod deps;
@@ -432,6 +434,31 @@ impl App {
         });
         player.safe_top = safe_top;
         player.safe_bottom = safe_bottom;
+        // The phone's own file picker (background photo and video).
+        #[cfg(target_os = "android")]
+        if let Some(android) = &self.android {
+            if let Some(purpose) = player.take_system_pick_request() {
+                let (kind, mime) = match purpose {
+                    crate::file_browser::PickPurpose::BackgroundVideo => (2, "video/*"),
+                    _ => (1, "image/*"),
+                };
+                if let Err(error) = android_support::pick_media(android, kind, mime) {
+                    player.system_pick_done(Err(error));
+                }
+            }
+            if player.system_pick_pending() {
+                match android_support::take_picked(android) {
+                    Some(android_support::Picked::File(_, path)) => {
+                        player.system_pick_done(Ok(Some(PathBuf::from(path))));
+                    }
+                    Some(android_support::Picked::Cancelled) => player.system_pick_done(Ok(None)),
+                    Some(android_support::Picked::Failed(error)) => {
+                        player.system_pick_done(Err(error));
+                    }
+                    None => {}
+                }
+            }
+        }
         player.update_logic(&self.egui_ctx);
         glass::begin_frame();
 

@@ -9,8 +9,16 @@ use std::time::{Duration, Instant};
 
 use egui::{ColorImage, TextureHandle, TextureOptions};
 
+// Android decodes and converts frames on the phone's CPU: a smaller
+// frame keeps that light, and it is still sharp enough behind the glass.
+#[cfg(not(target_os = "android"))]
 const WIDTH: usize = 1280;
+#[cfg(not(target_os = "android"))]
 const HEIGHT: usize = 720;
+#[cfg(target_os = "android")]
+const WIDTH: usize = 640;
+#[cfg(target_os = "android")]
+const HEIGHT: usize = 360;
 const FRAME_BYTES: usize = WIDTH * HEIGHT * 4;
 
 #[cfg(windows)]
@@ -143,11 +151,11 @@ impl VideoBackground {
                     })
                     .unwrap_or_default();
                 self.error = Some(if detail.is_empty() {
-                    "The background video stopped early — ffmpeg exited. \
-                     The file may be damaged or use an unsupported codec."
+                    "The background video stopped early: the file may be damaged \
+                     or use an unsupported codec."
                         .to_string()
                 } else {
-                    format!("The background video stopped early — ffmpeg: {detail}")
+                    format!("The background video stopped early: {detail}")
                 });
             }
         }
@@ -184,6 +192,14 @@ impl VideoBackground {
             return;
         }
 
+        // Android has no FFmpeg: the phone's own decoder (MediaCodec).
+        #[cfg(target_os = "android")]
+        {
+            self.start_android(path, blur, ctx);
+            return;
+        }
+
+        #[allow(unreachable_code)]
         let Some(ffmpeg) = find_ffmpeg() else {
             self.error = Some("Background video needs ffmpeg (in the bin folder, or installed on the system).".to_string());
             return;
@@ -293,6 +309,42 @@ impl VideoBackground {
 
             let _ = child.kill();
             let _ = child.wait();
+        });
+    }
+
+    /// Android: decode with MediaCodec on a thread of its own (see
+    /// `android_video`), feeding the same frame channel as FFmpeg does.
+    #[cfg(target_os = "android")]
+    fn start_android(&mut self, path: &Path, blur: f32, ctx: &egui::Context) {
+        self.pid = None;
+        self.stop = Arc::new(AtomicBool::new(false));
+        self.has_frame = false;
+        self.died = Arc::new(AtomicBool::new(false));
+        self.stderr_log = Arc::new(Mutex::new(String::new()));
+        self.blur = blur;
+        self.pending_blur = blur;
+        self.blur_changed_at = Instant::now();
+
+        let stop = self.stop.clone();
+        let died = self.died.clone();
+        let log = self.stderr_log.clone();
+        let (sender, receiver) = sync_channel::<Vec<u8>>(2);
+        self.receiver = Some(receiver);
+        let blank = vec![0u8; FRAME_BYTES];
+        let image = ColorImage::from_rgba_unmultiplied([WIDTH, HEIGHT], &blank);
+        self.texture = Some(ctx.load_texture("background-video", image, TextureOptions::LINEAR));
+
+        let path = path.to_path_buf();
+        thread::spawn(move || {
+            let result = crate::android_video::decode_loop(&path, WIDTH, HEIGHT, blur, sender, &stop);
+            if let Err(error) = result {
+                if let Ok(mut sink) = log.lock() {
+                    *sink = error;
+                }
+                if !stop.load(Ordering::Acquire) {
+                    died.store(true, Ordering::Release);
+                }
+            }
         });
     }
 
