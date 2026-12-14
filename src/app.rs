@@ -235,6 +235,8 @@ pub const FRAME_GAP: f32 = 10.0;
 enum SettingsTab {
     Appearance,
     Glass,
+    /// Phone only: the equalizer lives here instead of on the main screen.
+    Equalizer,
     Layout,
     Library,
     Downloads,
@@ -246,6 +248,7 @@ impl SettingsTab {
         match self {
             Self::Appearance => "appearance",
             Self::Glass => "glass",
+            Self::Equalizer => "equalizer",
             Self::Layout => "layout",
             Self::Library => "library",
             Self::Downloads => "downloads",
@@ -629,6 +632,7 @@ impl PlayerApp {
             if let Some(found) = [
                 SettingsTab::Appearance,
                 SettingsTab::Glass,
+                SettingsTab::Equalizer,
                 SettingsTab::Layout,
                 SettingsTab::Library,
                 SettingsTab::Downloads,
@@ -2815,7 +2819,7 @@ impl PlayerApp {
         let gap = self.config.ui.component_gap.clamp(4.0, 24.0);
         let shown: Vec<(PanelKind, f32)> = MOBILE_ORDER
             .into_iter()
-            .filter(|(kind, _)| self.panel_shown(*kind) && panel_available(*kind))
+            .filter(|(kind, _)| self.panel_shown(*kind) && self.panel_offered(*kind))
             .collect();
         if shown.is_empty() {
             return;
@@ -2831,6 +2835,40 @@ impl PlayerApp {
             top += height + gap;
         }
         crate::glass::set_clip(None);
+    }
+
+    /// Whether a component can be put on the main screen. The phone keeps
+    /// the equalizer and the downloader in Settings instead (see
+    /// `settings_component`), so its main screen stays a calm player.
+    fn panel_offered(&self, kind: PanelKind) -> bool {
+        if self.mobile && matches!(kind, PanelKind::Equalizer | PanelKind::Downloader) {
+            return false;
+        }
+        panel_available(kind)
+    }
+
+    /// A main-screen component inside a Settings tab: the phone's Equalizer
+    /// tab and the top of its Downloads tab. Same component as on the
+    /// desktop dashboard, on a card of its own.
+    fn settings_component(&mut self, ui: &mut Ui, theme: &Theme, kind: PanelKind) {
+        let (title, help, height) = if kind == PanelKind::Equalizer {
+            ("EQUALIZER", "Ten bands with presets; turn it on or off here.", 250.0)
+        } else {
+            ("DOWNLOADER", "Paste a YouTube or Spotify link to add it to your library.", 470.0)
+        };
+        Self::settings_heading(ui, theme, title, help);
+        if !panel_available(kind) {
+            ui.label(
+                egui::RichText::new(
+                    "Downloading is not available on Android yet: it needs yt-dlp, spotDL and FFmpeg, which Android apps cannot run.",
+                )
+                .size(11.5)
+                .color(theme.muted()),
+            );
+            return;
+        }
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+        self.draw_panel_at(ui, rect, kind);
     }
 
     /// Whether a component is shown: the phone layout keeps its own list
@@ -6410,7 +6448,7 @@ impl PlayerApp {
                         ui.add_space(2.0);
 
                         for kind in PANEL_KINDS {
-                            if !panel_available(kind) {
+                            if !self.panel_offered(kind) {
                                 continue;
                             }
                             let visible = self.panel_shown(kind);
@@ -6985,15 +7023,29 @@ impl PlayerApp {
                     close = true;
                 }
 
-                child.horizontal_wrapped(|ui| {
-                    for (tab, label) in [
+                // The phone has an Equalizer tab (the equalizer is not on its main
+                // screen) and no Layout tab (its layout is fixed).
+                let tabs: &[(SettingsTab, &str)] = if self.mobile {
+                    &[
+                        (SettingsTab::Appearance, "APPEARANCE"),
+                        (SettingsTab::Glass, "GLASS"),
+                        (SettingsTab::Equalizer, "EQUALIZER"),
+                        (SettingsTab::Library, "LIBRARY"),
+                        (SettingsTab::Downloads, "DOWNLOADS"),
+                        (SettingsTab::About, "ABOUT"),
+                    ]
+                } else {
+                    &[
                         (SettingsTab::Appearance, "APPEARANCE"),
                         (SettingsTab::Glass, "GLASS"),
                         (SettingsTab::Layout, "LAYOUT"),
                         (SettingsTab::Library, "LIBRARY"),
                         (SettingsTab::Downloads, "DOWNLOADS"),
                         (SettingsTab::About, "ABOUT"),
-                    ] {
+                    ]
+                };
+                child.horizontal_wrapped(|ui| {
+                    for &(tab, label) in tabs {
                         if ui::chip_button(
                             ui,
                             label,
@@ -7024,6 +7076,9 @@ impl PlayerApp {
                             SettingsTab::Glass => {
                                 self.glass_settings(ui, &theme);
                             }
+                            SettingsTab::Equalizer => {
+                                self.settings_component(ui, &theme, PanelKind::Equalizer);
+                            }
                             SettingsTab::Layout => {
                                 self.layout_settings(ui, &theme, &mut action);
                             }
@@ -7031,6 +7086,9 @@ impl PlayerApp {
                                 self.library_settings(ui, &theme, &mut action);
                             }
                             SettingsTab::Downloads => {
+                                if self.mobile {
+                                    self.settings_component(ui, &theme, PanelKind::Downloader);
+                                }
                                 self.download_settings(ui, &theme);
                             }
                             SettingsTab::About => {
