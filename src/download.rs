@@ -723,12 +723,19 @@ fn spawn(
     let cancel = Arc::new(AtomicBool::new(false));
     let pid = child.id();
 
+    // Each reader reports here when its stream ends, so `Finished` is only
+    // sent after the last lines (often the error that explains a failure).
+    let (reader_done, readers_done) = channel::<()>();
+    let mut readers = 0;
     if let Some(stdout) = child.stdout.take() {
-        spawn_reader(stdout, sender.clone());
+        spawn_reader(stdout, sender.clone(), reader_done.clone());
+        readers += 1;
     }
     if let Some(stderr) = child.stderr.take() {
-        spawn_reader(stderr, sender.clone());
+        spawn_reader(stderr, sender.clone(), reader_done.clone());
+        readers += 1;
     }
+    drop(reader_done);
 
     let cancel_flag = cancel.clone();
     thread::spawn(move || {
@@ -750,6 +757,16 @@ fn spawn(
             }
         };
 
+        // Let the readers deliver what the program printed last. Capped: a
+        // grandchild that keeps the pipe open must not hold this forever.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        for _ in 0..readers {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if readers_done.recv_timeout(left).is_err() {
+                break;
+            }
+        }
+
         let _ = sender.send(Message::Finished { code, cancelled });
     });
 
@@ -760,8 +777,16 @@ fn spawn(
     })
 }
 
-fn spawn_reader<R: Read + Send + 'static>(stream: R, sender: Sender<Message>) {
+fn spawn_reader<R: Read + Send + 'static>(stream: R, sender: Sender<Message>, done: Sender<()>) {
     thread::spawn(move || {
+        // Reports the end of the stream however the loop below ends.
+        struct Done(Sender<()>);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+            }
+        }
+        let _done = Done(done);
         let mut reader = BufReader::new(stream);
         let mut buffer = Vec::new();
 
