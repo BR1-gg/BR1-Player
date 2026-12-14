@@ -4,9 +4,10 @@
 use jni::objects::{JObject, JValue};
 use winit::platform::android::activity::AndroidApp;
 
-/// Asks for access to the phone's music. Android 13 and later call it
-/// READ_MEDIA_AUDIO, older versions READ_EXTERNAL_STORAGE; each version
-/// ignores the name it does not know. The prompt shows once; the library is
+/// Asks for access to the phone's music, and its photos and videos (for the
+/// background). Android 13 and later ask per kind (READ_MEDIA_*), older
+/// versions use READ_EXTERNAL_STORAGE; each version ignores the names it does
+/// not know. The prompt shows once; the library is
 /// scanned again when the app comes back to the front (see `resumed`).
 pub fn request_music_permission(app: &AndroidApp) {
     if let Err(err) = request(app) {
@@ -23,6 +24,8 @@ fn request(app: &AndroidApp) -> jni::errors::Result<()> {
 
     let names = [
         "android.permission.READ_MEDIA_AUDIO",
+        "android.permission.READ_MEDIA_IMAGES",
+        "android.permission.READ_MEDIA_VIDEO",
         "android.permission.READ_EXTERNAL_STORAGE",
     ];
     let string_class = env.find_class("java/lang/String")?;

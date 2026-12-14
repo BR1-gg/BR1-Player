@@ -11,6 +11,7 @@ use egui::{
 use crate::audio::{AudioEngine, EQ_FREQS};
 use crate::config::{self, Config, GlassPreset, GlassShape, PlayerLayout, TrackSort, UiConfig, EQ_BANDS};
 use crate::deps;
+use crate::file_browser::PickPurpose;
 use crate::download;
 use crate::glass::GlassSlot;
 use crate::library::{self, Track};
@@ -378,6 +379,8 @@ pub struct PlayerApp {
     /// width, and scroll inside the fixed dashboard frame. They can be shown
     /// or hidden but not moved. Set by `main.rs`.
     pub mobile: bool,
+    /// The in-app file browser, while it is open (phone layout).
+    file_browser: Option<crate::file_browser::FileBrowser>,
     /// Space the system bars take at the top and bottom of the phone screen
     /// (points); the phone layout stays clear of it. Set by `main.rs`.
     pub safe_top: f32,
@@ -561,6 +564,7 @@ impl PlayerApp {
             search_focus_request: false,
             custom_frame: false,
             mobile: false,
+            file_browser: None,
             safe_top: 0.0,
             safe_bottom: 0.0,
             window_maximized: false,
@@ -994,25 +998,105 @@ impl PlayerApp {
     }
 
     fn pick_files(&mut self) {
-        let extensions = [
-            "mp3", "m4a", "mp4", "aac", "flac", "wav", "ogg", "oga", "opus", "wma", "aiff", "aif",
-            "weba",
-        ];
-        if let Some(files) = crate::file_dialog::FileDialog::new()
-            .add_filter("Audio", &extensions)
-            .set_title("Add music files")
-            .pick_files()
-        {
-            self.start_scan(files);
-        }
+        self.request_pick(PickPurpose::AddFiles);
     }
 
     fn pick_folder(&mut self) {
-        if let Some(folder) = crate::file_dialog::FileDialog::new()
-            .set_title("Add a music folder")
-            .pick_folder()
-        {
-            self.start_scan(vec![folder]);
+        self.request_pick(PickPurpose::AddFolder);
+    }
+
+    /// Opens a picker for `purpose`: the system dialog on the desktop, the
+    /// in-app file browser in the phone layout (Android has no dialog a
+    /// native app can use). The result goes to `apply_pick` either way.
+    fn request_pick(&mut self, purpose: PickPurpose) {
+        if self.mobile {
+            let root = crate::platform::home().unwrap_or_else(|| PathBuf::from("/"));
+            self.file_browser = Some(crate::file_browser::FileBrowser::new(purpose, root));
+            return;
+        }
+        let dialog = crate::file_dialog::FileDialog::new();
+        let picked = match purpose {
+            PickPurpose::AddFiles => dialog
+                .add_filter(
+                    "Audio",
+                    &[
+                        "mp3", "m4a", "mp4", "aac", "flac", "wav", "ogg", "oga", "opus", "wma",
+                        "aiff", "aif", "weba",
+                    ],
+                )
+                .set_title("Add music files")
+                .pick_files(),
+            PickPurpose::AddFolder => dialog
+                .set_title("Add a music folder")
+                .pick_folder()
+                .map(|folder| vec![folder]),
+            PickPurpose::LibraryFolder | PickPurpose::SetupFolder => dialog
+                .set_title("Choose your music folder")
+                .pick_folder()
+                .map(|folder| vec![folder]),
+            PickPurpose::BackgroundPhoto => dialog
+                .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif"])
+                .set_title("Choose a background photo")
+                .pick_file()
+                .map(|path| vec![path]),
+            PickPurpose::BackgroundVideo => dialog
+                .add_filter("Video", &["mp4", "webm", "mkv", "mov", "m4v", "avi"])
+                .set_title("Choose a background video")
+                .pick_file()
+                .map(|path| vec![path]),
+        };
+        if let Some(paths) = picked {
+            self.apply_pick(purpose, paths);
+        }
+    }
+
+    /// `BR1_OPEN_PICKER=music|folder|photo` opens a picker at start-up, to
+    /// check the phone's file browser on the desktop.
+    pub fn open_picker_from_env(&mut self) {
+        let purpose = match std::env::var("BR1_OPEN_PICKER").as_deref() {
+            Ok("music") => PickPurpose::AddFiles,
+            Ok("folder") => PickPurpose::LibraryFolder,
+            Ok("photo") => PickPurpose::BackgroundPhoto,
+            _ => return,
+        };
+        self.request_pick(purpose);
+    }
+
+    /// Uses what a picker returned (see `request_pick`).
+    fn apply_pick(&mut self, purpose: PickPurpose, mut paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        match purpose {
+            PickPurpose::AddFiles | PickPurpose::AddFolder => self.start_scan(paths),
+            PickPurpose::LibraryFolder => {
+                self.library_root = paths.remove(0);
+                self.manager.settings.root = self.library_root.clone();
+                self.save_config();
+                self.start_scan(vec![self.library_root.clone()]);
+            }
+            PickPurpose::SetupFolder => self.library_root = paths.remove(0),
+            PickPurpose::BackgroundPhoto => {
+                self.config.ui.background_image = Some(paths.remove(0));
+                self.config.ui.background_video = None;
+                self.background_loaded = None;
+                self.video_error = None;
+                self.save_config();
+            }
+            PickPurpose::BackgroundVideo => {
+                self.config.ui.background_video = Some(paths.remove(0));
+                self.config.ui.background_image = None;
+                self.background_loaded = None;
+                self.video_error = None;
+                if self.config.ui.background_dim > 0.60 {
+                    self.config.ui.background_dim = 0.35;
+                    self.notice(
+                        "Background video added. DIM was lowered so the video is visible.",
+                        false,
+                    );
+                }
+                self.save_config();
+            }
         }
     }
 
@@ -1454,15 +1538,7 @@ impl PlayerApp {
     }
 
     fn choose_library_folder(&mut self) {
-        if let Some(folder) = crate::file_dialog::FileDialog::new()
-            .set_title("Choose your music folder")
-            .pick_folder()
-        {
-            self.library_root = folder;
-            self.manager.settings.root = self.library_root.clone();
-            self.save_config();
-            self.start_scan(vec![self.library_root.clone()]);
-        }
+        self.request_pick(PickPurpose::LibraryFolder);
     }
 
     fn finish_setup(&mut self) {
@@ -1697,12 +1773,7 @@ impl PlayerApp {
             if ui::pill_button_sized(ui, 150.0, "Choose folder", true, &theme, GlassSlot::Setup)
                 .clicked()
             {
-                if let Some(folder) = crate::file_dialog::FileDialog::new()
-                    .set_title("Choose your music folder")
-                    .pick_folder()
-                {
-                    self.library_root = folder;
-                }
+                self.request_pick(PickPurpose::SetupFolder);
             }
             if ui::pill_button_sized(ui, 132.0, "Use default", false, &theme, GlassSlot::Setup)
                 .clicked()
@@ -2118,38 +2189,11 @@ impl PlayerApp {
     }
 
     fn choose_background(&mut self) {
-        if let Some(path) = crate::file_dialog::FileDialog::new()
-            .add_filter("Images", &["png", "jpg", "jpeg", "webp", "bmp", "gif"])
-            .set_title("Choose a background photo")
-            .pick_file()
-        {
-            self.config.ui.background_image = Some(path);
-            self.config.ui.background_video = None;
-            self.background_loaded = None;
-            self.video_error = None;
-            self.save_config();
-        }
+        self.request_pick(PickPurpose::BackgroundPhoto);
     }
 
     fn choose_background_video(&mut self) {
-        if let Some(path) = crate::file_dialog::FileDialog::new()
-            .add_filter("Video", &["mp4", "webm", "mkv", "mov", "m4v", "avi"])
-            .set_title("Choose a background video")
-            .pick_file()
-        {
-            self.config.ui.background_video = Some(path);
-            self.config.ui.background_image = None;
-            self.background_loaded = None;
-            self.video_error = None;
-            if self.config.ui.background_dim > 0.60 {
-                self.config.ui.background_dim = 0.35;
-                self.notice(
-                    "Background video added. DIM was lowered so the video is visible.",
-                    false,
-                );
-            }
-            self.save_config();
-        }
+        self.request_pick(PickPurpose::BackgroundVideo);
     }
 
     /// Drives the looping video background (decoded by the bundled ffmpeg).
@@ -7587,7 +7631,15 @@ impl PlayerApp {
                 {
                     self.choose_background();
                 }
-                if ui::chip_button(ui, "CHOOSE VIDEO", has_video, width, theme, GlassSlot::SettingsControl)
+                // Video backgrounds are decoded by FFmpeg, which an Android
+                // app cannot run: there is no video option there yet.
+                if cfg!(target_os = "android") {
+                    ui.label(
+                        egui::RichText::new("Video backgrounds are not on Android yet.")
+                            .size(10.5)
+                            .color(theme.faint()),
+                    );
+                } else if ui::chip_button(ui, "CHOOSE VIDEO", has_video, width, theme, GlassSlot::SettingsControl)
                     .clicked()
                 {
                     self.choose_background_video();
@@ -8877,6 +8929,32 @@ impl PlayerApp {
                 self.theme.real_glass = real_capable;
                 self.theme.liquid.enabled = self.config.ui.liquid.enabled;
             });
+
+        // The in-app file browser, over everything (Settings included).
+        if self.file_browser.is_some() {
+            let screen = ctx.content_rect();
+            let card = if self.mobile {
+                self.layout_rects(screen).1
+            } else {
+                Rect::from_center_size(
+                    screen.center(),
+                    vec2((screen.width() * 0.6).min(560.0), (screen.height() * 0.8).min(640.0)),
+                )
+            };
+            let theme = self.theme;
+            let outcome = self
+                .file_browser
+                .as_mut()
+                .and_then(|browser| browser.show(ctx, card, &theme));
+            if let Some(outcome) = outcome {
+                let purpose = self.file_browser.take().map(|browser| browser.purpose);
+                if let (Some(purpose), crate::file_browser::BrowserResult::Picked(paths)) =
+                    (purpose, outcome)
+                {
+                    self.apply_pick(purpose, paths);
+                }
+            }
+        }
 
         self.theme.foreground_only = false;
 

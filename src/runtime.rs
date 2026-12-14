@@ -5,6 +5,7 @@ mod audio;
 mod config;
 mod deps;
 mod download;
+mod file_browser;
 mod file_dialog;
 mod glass;
 mod library;
@@ -739,6 +740,7 @@ impl ApplicationHandler for App {
         );
         player.mobile = self.mobile;
         player.custom_frame = !self.mobile;
+        player.open_picker_from_env();
         let liquid = Liquid::new(&gpu.device, gpu.config.format);
 
         self.window = Some(window.clone());

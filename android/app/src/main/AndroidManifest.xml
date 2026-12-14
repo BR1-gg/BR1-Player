@@ -3,8 +3,11 @@
 
     <!-- First-run download of the HRTF sets for spatial audio. -->
     <uses-permission android:name="android.permission.INTERNET" />
-    <!-- Reading the music on the phone (Android 13+ / older versions). -->
+    <!-- Reading music, and photos / videos for the background, on the phone
+         (Android 13+ asks per kind; older versions use READ_EXTERNAL_STORAGE). -->
     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
