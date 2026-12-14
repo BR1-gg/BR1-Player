@@ -5,6 +5,10 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_QUALITY: u16 = 256;
 pub const DEFAULT_PARALLEL: usize = 6;
 pub const PANEL_COUNT: usize = 7;
+/// Components the phone layout shows at first, by panel index (current
+/// playlist, player, downloader, playlists, equalizer, visualizer, spatial
+/// audio): the player, the current playlist and the playlists.
+pub const DEFAULT_MOBILE_PANELS: [bool; PANEL_COUNT] = [true, true, false, true, false, false, false];
 /// Index of the spatial audio panel in [`UiConfig::panels`].
 pub const SPATIAL_PANEL: usize = 6;
 /// Index of the equalizer panel in [`UiConfig::panels`].
@@ -588,6 +592,10 @@ pub struct UiConfig {
     pub player_layout: PlayerLayout,
     /// How the audio visualizer draws the sound.
     pub visualizer_style: VisualizerStyle,
+    /// Which components the phone layout shows, by panel index. The phone
+    /// keeps its own list so showing or hiding there never changes the
+    /// desktop layout. Default: player, current playlist and playlists.
+    pub mobile_panels: [bool; PANEL_COUNT],
     /// Times each song was played, keyed by file path, for the most-used sort.
     pub track_plays: BTreeMap<String, u64>,
     /// Apple-style liquid glass for the selected component groups.
@@ -696,6 +704,7 @@ impl Default for UiConfig {
             track_sort: TrackSort::default(),
             player_layout: PlayerLayout::default(),
             visualizer_style: VisualizerStyle::default(),
+            mobile_panels: DEFAULT_MOBILE_PANELS,
             track_plays: BTreeMap::new(),
             liquid: GlassConfig::default(),
         }
@@ -1067,6 +1076,12 @@ fn load_from_with(path: &Path, migrate_design: bool) -> Option<Config> {
                     ui.track_sort = sort;
                 }
             }
+            "ui_mobile_panels" => {
+                let flags: Vec<bool> = value.split(',').map(|part| part.trim() == "1").collect();
+                if flags.len() == PANEL_COUNT {
+                    ui.mobile_panels.copy_from_slice(&flags);
+                }
+            }
             "ui_visualizer_style" => {
                 if let Some(style) = VisualizerStyle::parse(value) {
                     ui.visualizer_style = style;
@@ -1339,6 +1354,12 @@ pub fn save_to(path: &Path, config: &Config) {
     let _ = writeln!(text, "ui_track_sort={}", ui.track_sort.key());
     let _ = writeln!(text, "ui_player_art={}", ui.player_layout.key());
     let _ = writeln!(text, "ui_visualizer_style={}", ui.visualizer_style.key());
+    let mobile_panels: Vec<&str> = ui
+        .mobile_panels
+        .iter()
+        .map(|shown| if *shown { "1" } else { "0" })
+        .collect();
+    let _ = writeln!(text, "ui_mobile_panels={}", mobile_panels.join(","));
     if !ui.track_plays.is_empty() {
         let plays = ui
             .track_plays

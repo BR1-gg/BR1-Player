@@ -1053,26 +1053,16 @@ struct Liquid {
     animating: bool,
 }
 
+/// Which glass a spec is, from one frame to the next: its kind, its
+/// container and its place among the glass of that kind this frame. Not its
+/// position: then glass that moves (a scrolled list, a resized window, a
+/// dragged panel) would count as new every frame, fade out and materialize
+/// again, which reads as the glass "refreshing" whenever anything moves.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct GlassKey {
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
     slot: u8,
-}
-
-impl GlassKey {
-    fn new(spec: &GlassSpec) -> Self {
-        let rect = spec.rect;
-        Self {
-            x: rect.center().x.round() as i32,
-            y: rect.center().y.round() as i32,
-            w: rect.width().round() as i32,
-            h: rect.height().round() as i32,
-            slot: spec.slot as u8,
-        }
-    }
+    container: Option<u64>,
+    ordinal: u32,
 }
 
 impl Liquid {
@@ -1102,15 +1092,32 @@ impl Liquid {
         }
 
         let mut seen = HashSet::with_capacity(specs.len());
+        let mut ordinals: HashMap<(u8, Option<u64>), u32> = HashMap::new();
         for spec in specs {
-            let key = GlassKey::new(spec);
+            let ordinal = ordinals.entry((spec.slot as u8, spec.container)).or_insert(0);
+            let key = GlassKey {
+                slot: spec.slot as u8,
+                container: spec.container,
+                ordinal: *ordinal,
+            };
+            *ordinal += 1;
             seen.insert(key);
             let material = material_for(spec);
             let shape = shape_for(spec.shape);
             if let Some(id) = self.ids.get(&key).copied() {
-                self.scene.set_frame(id, rect(spec));
-                self.scene
-                    .set_material_with(id, material, liquid_rust::Spring::new(0.3, 0.0));
+                let frame = rect(spec);
+                let moved = self.scene.glass(id).is_none_or(|glass| glass.frame != frame);
+                if moved {
+                    // Layout moves jump (scrolling, resizing, dragging):
+                    // the glass goes with its content at once instead of
+                    // springing after it, and takes the new look at once.
+                    self.scene.place(id, frame);
+                    self.scene.set_material(id, material);
+                } else {
+                    // In place: hover and press looks fade softly.
+                    self.scene
+                        .set_material_with(id, material, liquid_rust::Spring::new(0.3, 0.0));
+                }
                 self.scene.set_shape(id, shape);
             } else {
                 let container = spec.container.map(|container| {

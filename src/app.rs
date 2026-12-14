@@ -64,17 +64,51 @@ const PANEL_KINDS: [PanelKind; 7] = [
     PanelKind::SpatialAudio,
 ];
 
-/// Order and height (points) of the components in the phone layout, as in
-/// the Android mockup: player first, then what you look at while it plays.
+/// Order (top to bottom) and natural height (points) of the components in the
+/// phone layout: the player on top, the current playlist in the middle taking
+/// what is left (0.0 here), the playlists as a small strip at the bottom.
 const MOBILE_ORDER: [(PanelKind, f32); 7] = [
-    (PanelKind::Player, 300.0),
-    (PanelKind::Visualizer, 168.0),
-    (PanelKind::CurrentPlaylist, 392.0),
-    (PanelKind::Playlists, 190.0),
-    (PanelKind::Equalizer, 232.0),
-    (PanelKind::SpatialAudio, 340.0),
-    (PanelKind::Downloader, 360.0),
+    (PanelKind::Player, 262.0),
+    (PanelKind::Visualizer, 112.0),
+    (PanelKind::CurrentPlaylist, 0.0),
+    (PanelKind::Equalizer, 178.0),
+    (PanelKind::SpatialAudio, 214.0),
+    (PanelKind::Downloader, 250.0),
+    (PanelKind::Playlists, 132.0),
 ];
+/// Least height the current playlist keeps; the others shrink to leave it.
+const MOBILE_LIST_MIN: f32 = 150.0;
+
+/// Heights for the phone layout's components (see `mobile_dashboard`), in
+/// the order given, filling `available` points with `gap` between them. The
+/// current playlist (natural height 0) takes what is left.
+fn mobile_heights(shown: &[(PanelKind, f32)], available: f32, gap: f32) -> Vec<f32> {
+    let gaps = gap * shown.len().saturating_sub(1) as f32;
+    let space = (available - gaps).max(0.0);
+    let fixed: f32 = shown.iter().map(|(_, height)| *height).sum();
+    let has_list = shown.iter().any(|(kind, _)| *kind == PanelKind::CurrentPlaylist);
+    let reserve = if has_list { MOBILE_LIST_MIN.min(space) } else { 0.0 };
+    // Everything else shrinks together when it does not fit; without the
+    // current playlist, spare room is shared out the same way.
+    let scale = if fixed <= 0.0 {
+        1.0
+    } else if !has_list || fixed > space - reserve {
+        ((space - reserve) / fixed).max(0.0)
+    } else {
+        1.0
+    };
+    let list = (space - fixed * scale).max(0.0);
+    shown
+        .iter()
+        .map(|(kind, height)| {
+            if *kind == PanelKind::CurrentPlaylist {
+                list
+            } else {
+                height * scale
+            }
+        })
+        .collect()
+}
 
 /// Whether a component works on this platform. The downloader runs yt-dlp,
 /// spotDL and FFmpeg as separate programs, which an Android app cannot do.
@@ -2185,7 +2219,7 @@ impl PlayerApp {
             *current += (next - *current) * 0.5;
         }
 
-        let visualizer_visible = self.config.ui.panels[PanelKind::Visualizer.index()].visible;
+        let visualizer_visible = self.panel_shown(PanelKind::Visualizer);
         if self.is_playing() && visualizer_visible {
             ctx.request_repaint_after(Duration::from_millis(33));
         }
@@ -2770,48 +2804,43 @@ impl PlayerApp {
         self.status_toast(ui, frame);
     }
 
-    /// Phone dashboard (see `mobile`): the visible components stacked full
-    /// width in a fixed order, scrolling inside the dashboard frame. The
-    /// frame itself stays put; glass is cut to it so nothing spills over the
-    /// top bar while scrolling.
+    /// Phone dashboard (see `mobile`): the shown components stacked full width
+    /// in a fixed order, sized to fill the frame exactly, so nothing scrolls
+    /// off screen: the player on top, the current playlist in the middle with
+    /// whatever height is left, the playlists as a small strip at the bottom.
+    /// When the shown components would not fit, all but the current playlist
+    /// shrink together so it keeps at least `MOBILE_LIST_MIN`.
     fn mobile_dashboard(&mut self, ui: &mut Ui, frame: Rect) {
-        // Inset from the frame's top and bottom by how far its rounded
-        // corner bends in where the components start (FRAME_GAP in), so a
-        // component scrolled under the edge never pokes past the corner.
-        let corner = self.theme.radius + FRAME_GAP;
-        let bend = corner - (corner * corner - (corner - FRAME_GAP).powi(2)).max(0.0).sqrt();
-        let viewport = Rect::from_min_max(
-            pos2(frame.left(), frame.top() + bend),
-            pos2(frame.right(), frame.bottom() - bend),
-        );
+        let content = Self::dashboard_content(frame);
         let gap = self.config.ui.component_gap.clamp(4.0, 24.0);
+        let shown: Vec<(PanelKind, f32)> = MOBILE_ORDER
+            .into_iter()
+            .filter(|(kind, _)| self.panel_shown(*kind) && panel_available(*kind))
+            .collect();
+        if shown.is_empty() {
+            return;
+        }
+        let heights = mobile_heights(&shown, content.height(), gap);
 
-        let mut child = ui.new_child(
-            UiBuilder::new()
-                .max_rect(viewport)
-                .layout(Layout::top_down(Align::Min))
-                .id_salt("mobile-dashboard"),
-        );
-        child.set_clip_rect(viewport);
-        crate::glass::set_clip(Some(viewport));
-        egui::ScrollArea::vertical()
-            .id_salt("mobile-dashboard-scroll")
-            .auto_shrink([false, false])
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .show(&mut child, |ui| {
-                ui.spacing_mut().item_spacing = vec2(0.0, gap);
-                ui.add_space((FRAME_GAP - bend).max(0.0));
-                for (kind, height) in MOBILE_ORDER {
-                    if !self.config.ui.panels[kind.index()].visible || !panel_available(kind) {
-                        continue;
-                    }
-                    let (row, _) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-                    self.draw_panel_at(ui, row.shrink2(vec2(FRAME_GAP, 0.0)), kind);
-                }
-                ui.add_space((FRAME_GAP - bend - gap).max(0.0));
-            });
+        // Lists inside the components still scroll; the page itself does not.
+        crate::glass::set_clip(Some(frame));
+        let mut top = content.top();
+        for ((kind, _), height) in shown.iter().zip(heights) {
+            let rect = Rect::from_min_size(pos2(content.left(), top), vec2(content.width(), height));
+            self.draw_panel_at(ui, rect, *kind);
+            top += height + gap;
+        }
         crate::glass::set_clip(None);
+    }
+
+    /// Whether a component is shown: the phone layout keeps its own list
+    /// (`mobile_panels`), the desktop uses each panel's `visible` flag.
+    fn panel_shown(&self, kind: PanelKind) -> bool {
+        if self.mobile {
+            self.config.ui.mobile_panels[kind.index()]
+        } else {
+            self.config.ui.panels[kind.index()].visible
+        }
     }
 
     /// Where a component sits: its grid cells laid out with the current
@@ -6384,7 +6413,7 @@ impl PlayerApp {
                             if !panel_available(kind) {
                                 continue;
                             }
-                            let visible = self.config.ui.panels[kind.index()].visible;
+                            let visible = self.panel_shown(kind);
                             if ui::menu_toggle_item(ui, kind.title(), visible, &theme).clicked() {
                                 action = Some(AddMenuAction::Toggle(kind));
                             }
@@ -6426,6 +6455,12 @@ impl PlayerApp {
             });
 
         match action {
+            Some(AddMenuAction::Toggle(kind)) if self.mobile => {
+                // The phone keeps its own list; its layout fits by itself.
+                let shown = &mut self.config.ui.mobile_panels[kind.index()];
+                *shown = !*shown;
+                self.save_config();
+            }
             Some(AddMenuAction::Toggle(kind)) => {
                 let was_visible = self.config.ui.panels[kind.index()].visible;
                 if was_visible {
