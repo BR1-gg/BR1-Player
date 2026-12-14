@@ -341,6 +341,10 @@ pub struct PlayerApp {
     /// width, and scroll inside the fixed dashboard frame. They can be shown
     /// or hidden but not moved. Set by `main.rs`.
     pub mobile: bool,
+    /// Space the system bars take at the top and bottom of the phone screen
+    /// (points); the phone layout stays clear of it. Set by `main.rs`.
+    pub safe_top: f32,
+    pub safe_bottom: f32,
     /// Whether the window is maximized (square corners, no resize edges).
     pub window_maximized: bool,
     /// What the UI asked the window to do this frame; `main.rs` takes it.
@@ -520,6 +524,8 @@ impl PlayerApp {
             search_focus_request: false,
             custom_frame: false,
             mobile: false,
+            safe_top: 0.0,
+            safe_bottom: 0.0,
             window_maximized: false,
             window_request: None,
             search_rect: None,
@@ -8387,6 +8393,12 @@ impl PlayerApp {
         }
     }
 
+    /// True while the background behind the glass changes by itself (a
+    /// playing video), so the glass must redo its blur every frame.
+    pub fn background_animating(&self) -> bool {
+        self.video.is_running()
+    }
+
     /// Saves the settings without stopping anything: Android may close a
     /// backgrounded app without warning, so it saves when sent there.
     pub fn save_now(&self) {
@@ -8512,6 +8524,16 @@ impl PlayerApp {
     }
 
     fn layout_rects(&self, rect: Rect) -> (Rect, Rect) {
+        // On the phone the backdrop runs under the status and navigation
+        // bars, but the top bar and the frame stay clear of them.
+        let rect = if self.mobile {
+            Rect::from_min_max(
+                pos2(rect.left(), rect.top() + self.safe_top),
+                pos2(rect.right(), rect.bottom() - self.safe_bottom),
+            )
+        } else {
+            rect
+        };
         let bar_height = self.top_bar_height(rect);
         let top = Rect::from_min_size(rect.min, vec2(rect.width(), bar_height));
         // The dashboard sits FRAME_GAP in from the window edge, so its corners

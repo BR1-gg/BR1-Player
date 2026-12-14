@@ -54,3 +54,47 @@ pub fn sync_soft_keyboard(app: &AndroidApp, wants_text: bool, shown: &mut bool) 
     }
     *shown = wants_text;
 }
+
+/// Heights in pixels of the status bar (top) and the navigation bar
+/// (bottom). The app's theme makes both translucent, so the app draws under
+/// them and keeps its UI clear by these amounts (zero when unknown).
+pub fn system_bar_heights(app: &AndroidApp) -> (f32, f32) {
+    match bar_heights(app) {
+        Ok((top, bottom)) => (top as f32, bottom as f32),
+        Err(err) => {
+            eprintln!("could not read the system bar heights: {err}");
+            // A typical status bar, so the clock never covers the top bar.
+            (24.0 * 2.75, 0.0)
+        }
+    }
+}
+
+fn bar_heights(app: &AndroidApp) -> jni::errors::Result<(i32, i32)> {
+    // SAFETY: as in `request`.
+    let vm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr().cast()) }?;
+    let mut env = vm.attach_current_thread()?;
+    let activity = unsafe { JObject::from_raw(app.activity_as_ptr().cast()) };
+    let resources = env
+        .call_method(&activity, "getResources", "()Landroid/content/res/Resources;", &[])?
+        .l()?;
+
+    let mut dimension = |name: &str| -> jni::errors::Result<i32> {
+        let name = env.new_string(name)?;
+        let kind = env.new_string("dimen")?;
+        let package = env.new_string("android")?;
+        let id = env
+            .call_method(
+                &resources,
+                "getIdentifier",
+                "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)I",
+                &[JValue::Object(&name), JValue::Object(&kind), JValue::Object(&package)],
+            )?
+            .i()?;
+        if id == 0 {
+            return Ok(0);
+        }
+        env.call_method(&resources, "getDimensionPixelSize", "(I)I", &[JValue::Int(id)])?
+            .i()
+    };
+    Ok((dimension("status_bar_height")?, dimension("navigation_bar_height")?))
+}

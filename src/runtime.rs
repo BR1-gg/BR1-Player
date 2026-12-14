@@ -95,6 +95,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `BR1_MOBILE=1` opens the phone layout in a phone-sized window, to see
     // and test the Android UI on the desktop.
     app.mobile = std::env::var_os("BR1_MOBILE").is_some_and(|value| value == "1");
+    app.safe_area_override = std::env::var("BR1_SAFE_AREA").ok().and_then(|value| {
+        let (top, bottom) = value.split_once(',')?;
+        Some((top.trim().parse().ok()?, bottom.trim().parse().ok()?))
+    });
     // The tray's events arrive on other threads; they wake the loop with
     // an empty user event.
     app.proxy = Some(event_loop.create_proxy());
@@ -124,6 +128,9 @@ fn android_main(android: winit::platform::android::activity::AndroidApp) {
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = App::new(Vec::new(), false, false, None);
     app.mobile = true;
+    // The app draws under the (translucent) status and navigation bars;
+    // their heights become the layout's top and bottom insets.
+    app.bar_insets_px = android_support::system_bar_heights(&android);
     app.android = Some(android);
     app.proxy = Some(event_loop.create_proxy());
     if let Err(err) = event_loop.run_app(&mut app) {
@@ -153,6 +160,18 @@ struct App {
     player: Option<PlayerApp>,
     liquid: Option<Liquid>,
     last_frame: Instant,
+    /// Fingerprint and size of the last background (what the glass
+    /// refracts), so the glass can reuse its blur while it stays the same.
+    content_fingerprint: Option<(u64, u32, u32)>,
+    /// The background must count as changed on the next frame (a new
+    /// offscreen texture after an Android resume).
+    content_reset: bool,
+    /// Height of the status bar (top) and navigation bar (bottom) the app
+    /// draws under on Android, in physical pixels.
+    bar_insets_px: (f32, f32),
+    /// `BR1_SAFE_AREA=top,bottom` (points): pretend there are system bars,
+    /// to check the phone layout's insets on the desktop.
+    safe_area_override: Option<(f32, f32)>,
     /// The close control was pressed; the event loop exits on its next turn.
     exit_requested: bool,
     /// Size and corner radius (physical px) of the rounded window region last
@@ -197,6 +216,10 @@ impl App {
             player: None,
             liquid: None,
             last_frame: Instant::now(),
+            content_fingerprint: None,
+            content_reset: false,
+            bar_insets_px: (0.0, 0.0),
+            safe_area_override: None,
             exit_requested: false,
             window_shape: None,
             proxy: None,
@@ -401,6 +424,13 @@ impl App {
         gpu.ensure_size(size.width, size.height);
 
         let raw_input = state.take_egui_input(&window);
+        // Keep the phone UI clear of the status and navigation bars.
+        let (safe_top, safe_bottom) = self.safe_area_override.unwrap_or_else(|| {
+            let scale = window.scale_factor() as f32;
+            (self.bar_insets_px.0 / scale, self.bar_insets_px.1 / scale)
+        });
+        player.safe_top = safe_top;
+        player.safe_bottom = safe_bottom;
         player.update_logic(&self.egui_ctx);
         glass::begin_frame();
 
@@ -439,6 +469,20 @@ impl App {
         let background_shapes = shapes;
         let background_primitives =
             self.egui_ctx.tessellate(background_shapes, pixels_per_point);
+        // Did what the glass refracts change since the last frame? If not,
+        // the glass reuses its blur pyramid, the costly part (above all on
+        // a phone, where scrolling moves only the glass, not the frame).
+        let fingerprint = (
+            primitives_fingerprint(&background_primitives),
+            size.width,
+            size.height,
+        );
+        let content_changed = self.content_reset
+            || self.content_fingerprint != Some(fingerprint)
+            || !textures_delta.set.is_empty()
+            || player.background_animating();
+        self.content_fingerprint = Some(fingerprint);
+        self.content_reset = false;
         let foreground_primitives =
             self.egui_ctx.tessellate(foreground_shapes, pixels_per_point);
         let screen_descriptor = egui_wgpu::ScreenDescriptor {
@@ -543,7 +587,7 @@ impl App {
             target: &target_view,
             size: (size.width, size.height),
             scale: pixels_per_point,
-            content_changed: true,
+            content_changed,
         };
         liquid
             .renderer
@@ -584,6 +628,37 @@ impl App {
     }
 }
 
+/// A cheap fingerprint of tessellated egui output: clip rects, textures and
+/// every vertex. Equal fingerprints mean the same picture (barring a texture
+/// whose pixels changed, which `textures_delta` reports separately).
+fn primitives_fingerprint(primitives: &[egui::ClippedPrimitive]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |value: u64| {
+        hash = (hash ^ value).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(5);
+    };
+    for primitive in primitives {
+        let clip = primitive.clip_rect;
+        mix(((clip.min.x.to_bits() as u64) << 32) | clip.min.y.to_bits() as u64);
+        mix(((clip.max.x.to_bits() as u64) << 32) | clip.max.y.to_bits() as u64);
+        match &primitive.primitive {
+            egui::epaint::Primitive::Mesh(mesh) => {
+                mix(match mesh.texture_id {
+                    egui::TextureId::Managed(id) => id,
+                    egui::TextureId::User(id) => id ^ (1 << 63),
+                });
+                mix(mesh.indices.len() as u64);
+                for vertex in &mesh.vertices {
+                    mix(((vertex.pos.x.to_bits() as u64) << 32) | vertex.pos.y.to_bits() as u64);
+                    mix(((vertex.uv.x.to_bits() as u64) << 32) | vertex.uv.y.to_bits() as u64);
+                    mix(u32::from_le_bytes(vertex.color.to_array()) as u64);
+                }
+            }
+            egui::epaint::Primitive::Callback(_) => mix(u64::MAX),
+        }
+    }
+    hash
+}
+
 fn apply_textures(
     renderer: &mut egui_wgpu::Renderer,
     device: &wgpu::Device,
@@ -606,6 +681,8 @@ impl ApplicationHandler for App {
                 if let Err(err) = gpu.resume(window.clone()) {
                     eprintln!("could not rebuild the window surface: {err}");
                 }
+                // The offscreen background texture is new: rebuild the blur.
+                self.content_reset = true;
             }
             // Back in front, maybe from the "allow access to music"
             // prompt: pick up what the music folder holds now.

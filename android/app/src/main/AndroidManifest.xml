@@ -13,7 +13,7 @@
         android:label="BR1 Player"
         android:icon="@mipmap/ic_launcher"
         android:hasCode="false"
-        android:theme="@android:style/Theme.Black.NoTitleBar">
+        android:theme="@style/BR1Theme">
 
         <!-- The whole app is the native library br1_player_android. -->
         <activity

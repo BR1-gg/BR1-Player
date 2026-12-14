@@ -309,7 +309,11 @@ pub fn paint_backdrop(painter: &Painter, rect: Rect, theme: &Theme, time: f64) {
     }
 
     // Slow, restrained ambient glows so the outer frame does not look flat.
+    // The drift moves in small steps (about one every half second) rather
+    // than on every frame: the glass reuses its blur while what is behind
+    // it stays the same, and an always-moving glow would defeat that.
     let drift = ((time * 0.15) as f32).sin() * 0.5 + 0.5;
+    let drift = (drift * 48.0).round() / 48.0;
     let left_center = pos2(
         rect.left() + rect.width() * (0.16 + 0.03 * drift),
         rect.top() + rect.height() * 0.20,

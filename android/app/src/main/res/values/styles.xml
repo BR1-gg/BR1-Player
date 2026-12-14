@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The app draws under translucent system bars and keeps its own UI
+         clear of them (see android_support::system_bar_heights), so the
+         backdrop shows behind the clock instead of a hard black strip. -->
+    <style name="BR1Theme" parent="@android:style/Theme.Black.NoTitleBar">
+        <item name="android:windowBackground">@android:color/black</item>
+        <item name="android:windowTranslucentStatus">true</item>
+        <item name="android:windowTranslucentNavigation">true</item>
+    </style>
+</resources>

@@ -103,6 +103,11 @@ pub enum Event {
 
 /// Tool indices that are missing from the folder the player loads them from.
 pub fn missing_tools() -> Vec<usize> {
+    // Android apps cannot run these programs, so none are downloaded there
+    // (the phone has no downloader yet); only the HRTF sets are.
+    if cfg!(target_os = "android") {
+        return Vec::new();
+    }
     match crate::download::tools_dir() {
         Some(dir) => TOOLS
             .iter()
