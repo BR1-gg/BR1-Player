@@ -1,8 +1,7 @@
 # BR1 Player
 
-A polished music player for Windows, macOS, Linux and Android with playlist
-downloads, a real 10-band equalizer, a live visualizer and true binaural spatial
-audio.
+A polished music player for Windows and Linux with playlist downloads, a real
+10-band equalizer, a live visualizer and true binaural spatial audio.
 
 ![BR1 Player — Aurora dashboard](screenshots/01-aurora-dashboard.png)
 
@@ -10,8 +9,8 @@ audio.
 
 BR1 Player is a local-first music player. Keep your music in folders, build
 playlists from those folders, or download playlists from YouTube and Spotify.
-It is a portable app for Windows, macOS, Linux and Android with no account, no
-cloud library and no installer.
+It is a portable app for Windows and Linux with no account, no cloud library
+and no installer.
 
 ## What you can do
 
@@ -92,13 +91,6 @@ cloud library and no installer.
    - **Linux (x86_64):** unpack `BR1-Player-<version>-linux-x86_64.tar.gz` and
      run `./br1-player`, or run `./install.sh` once to add BR1 Player to your
      app menu (it installs for your user only, no root needed).
-   - **macOS 11 or later (Apple Silicon or Intel):** unzip
-     `BR1-Player-<version>-macos.zip` and move **BR1 Player** to Applications.
-     The app is not notarized by Apple yet, so the first time right-click it
-     and choose **Open** (or allow it in System Settings → Privacy & Security).
-   - **Android 8.0 or later (64-bit ARM, beta):** download
-     `BR1-Player-<version>-android-arm64.apk` on the phone and open it. Android
-     asks once to allow installing from your browser or file manager.
 3. On the first start, BR1 Player automatically downloads its music tools and
    two measured KEMAR headphone profiles. There is nothing to install by hand,
    and this setup only happens once. Later starts use what is already there.
@@ -112,34 +104,13 @@ installed with your package manager, BR1 Player uses those instead of
 downloading its own copy. Linux needs the usual desktop libraries (ALSA, GTK 3,
 Vulkan or OpenGL drivers), which every desktop distribution already has.
 
-On macOS, settings and tools live in `~/Library/Application Support/BR1 Player`,
-and yt-dlp, spotDL or FFmpeg installed with Homebrew are used if present.
-
-### Android (beta)
-
-The Android app is the same player in a phone layout that fits the screen:
-the current playlist on top, the player under it and the playlists as a strip
-at the bottom, inside a fixed frame. **+** shows or hides components; Liquid
-Glass, the visualizer, the equalizer (in Settings), spatial audio and the
-themes all work as on the desktop.
-
-- It plays the music in the phone's **Music** folder and asks for access to
-  it on the first start.
-- Background photos and videos are picked with the phone's own file picker;
-  **Settings → Appearance → ADJUST** chooses which part of them shows. Videos
-  play with the phone's own decoder.
-- Downloading is not on Android yet: it needs yt-dlp, spotDL and FFmpeg as
-  separate programs, which Android apps cannot run.
-- The APK is signed with a test key, so it installs by hand but is not on the
-  Play Store.
-
 ## Good to know
 
 - The screenshots use a demo library of made-up songs.
 - The player works offline; an internet connection is only needed for downloads
   and the first-run setup.
 - The tray icon, the Windows media controls and "Open with" registration are
-  Windows-only for now; everything else works the same on macOS and Linux.
+  Windows-only for now; everything else works the same on Linux.
 - Windows 11 puts new tray icons behind the **^** arrow next to the clock. Drag
   the BR1 logo onto the taskbar, or turn it on under Settings → Personalization
   → Taskbar → Other system tray icons, to keep it visible.
