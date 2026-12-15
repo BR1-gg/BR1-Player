@@ -17,7 +17,7 @@ pub const EQ_BANDS: usize = 10;
 /// Version of the dashboard design. A config saved by an older design gets
 /// the current look and arrangement once on load (see
 /// [`UiConfig::apply_design_defaults`]); everything else it stored is kept.
-pub const UI_DESIGN: u32 = 5;
+pub const UI_DESIGN: u32 = 6;
 
 /// How the current playlist's song list is ordered.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -664,8 +664,8 @@ impl Default for UiConfig {
             background_blur: 0.0,
             // Panels sit on the 24 x 12 dashboard grid (see app.rs, Cells),
             // as exact cell fractions: song list 5 columns, player 12,
-            // visualizer 7 across the top 7 rows; playlists 17 columns and
-            // the equalizer 7 across the bottom 5 rows.
+            // visualizer 7 across the top 7 rows; playlists across the bottom
+            // 5 rows. The equalizer and the downloader live in Settings.
             panels: [
                 // Current playlist (left)
                 PanelRect::new(0.0, 0.0, 5.0 / 24.0, 7.0 / 12.0),
@@ -679,10 +679,16 @@ impl Default for UiConfig {
                     h: 7.0 / 12.0,
                     visible: false,
                 },
-                // Playlist covers (bottom, spanning left + centre)
-                PanelRect::new(0.0, 7.0 / 12.0, 17.0 / 24.0, 5.0 / 12.0),
-                // Equalizer (bottom right)
-                PanelRect::new(17.0 / 24.0, 7.0 / 12.0, 7.0 / 24.0, 5.0 / 12.0),
+                // Playlist covers (bottom, full width)
+                PanelRect::new(0.0, 7.0 / 12.0, 1.0, 5.0 / 12.0),
+                // Equalizer: in Settings, not on the dashboard
+                PanelRect {
+                    x: 17.0 / 24.0,
+                    y: 7.0 / 12.0,
+                    w: 7.0 / 24.0,
+                    h: 5.0 / 12.0,
+                    visible: false,
+                },
                 // Audio visualizer (right, beside the player)
                 PanelRect::new(17.0 / 24.0, 0.0, 7.0 / 24.0, 7.0 / 12.0),
                 // Spatial audio (right) — off the dashboard by default
@@ -1228,11 +1234,30 @@ fn load_from_with(path: &Path, migrate_design: bool) -> Option<Config> {
             // Saved by an older look: its colours and panel arrangement
             // belong to that look, so start from the current design.
             ui.apply_design_defaults();
-        } else {
+        } else if design == 4 {
             // Design 4 already had this look; only its free-form panel
             // positions predate the dashboard grid, so lay them out again.
             let design_defaults = UiConfig::default();
             ui.panels = design_defaults.panels;
+        }
+        if design < 6 {
+            // Design 6 moved the equalizer and the downloader into Settings.
+            // Playlists that sat in their default place beside the equalizer
+            // take the whole bottom row, as in the new default.
+            let old_playlists = PanelRect::new(0.0, 7.0 / 12.0, 17.0 / 24.0, 5.0 / 12.0);
+            let equalizer_shown = ui.panels[4].visible;
+            let playlists = &mut ui.panels[3];
+            if playlists.visible
+                && (playlists.x - old_playlists.x).abs() < 0.01
+                && (playlists.y - old_playlists.y).abs() < 0.01
+                && (playlists.w - old_playlists.w).abs() < 0.01
+                && (playlists.h - old_playlists.h).abs() < 0.01
+                && equalizer_shown
+            {
+                playlists.w = 1.0;
+            }
+            ui.panels[2].visible = false;
+            ui.panels[4].visible = false;
         }
     }
 

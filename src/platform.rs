@@ -11,6 +11,10 @@
 //!
 //! On Android, settings and data live in the app's private storage and the
 //! music library in shared storage (`/sdcard/Music`).
+//!
+//! On macOS, settings and tools live in `~/Library/Application Support/BR1
+//! Player`, and tools from Homebrew are found even when the app is opened
+//! from the Finder (which does not get the Terminal's PATH).
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -56,6 +60,9 @@ pub fn config_base() -> Option<PathBuf> {
     if let Some(dir) = ANDROID_DATA.get() {
         return Some(dir.clone());
     }
+    if cfg!(target_os = "macos") {
+        return home().map(|home| home.join("Library").join("Application Support"));
+    }
     if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)
     } else {
@@ -72,6 +79,9 @@ pub fn data_base() -> Option<PathBuf> {
     if let Some(dir) = ANDROID_DATA.get() {
         return Some(dir.clone());
     }
+    if cfg!(target_os = "macos") {
+        return home().map(|home| home.join("Library").join("Application Support"));
+    }
     if cfg!(windows) {
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
     } else {
@@ -87,11 +97,16 @@ pub fn data_base() -> Option<PathBuf> {
 /// as-is instead of downloading another copy.
 pub fn on_path(name: &str) -> Option<PathBuf> {
     let file = exe(name);
-    std::env::var_os("PATH").and_then(|paths| {
-        std::env::split_paths(&paths)
-            .map(|dir| dir.join(&file))
-            .find(|path| is_program(path))
-    })
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).collect())
+        .unwrap_or_default();
+    if cfg!(target_os = "macos") {
+        // Homebrew (Apple Silicon, then Intel) and MacPorts.
+        dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"].map(PathBuf::from));
+    }
+    dirs.into_iter()
+        .map(|dir| dir.join(&file))
+        .find(|path| is_program(path))
 }
 
 fn is_program(path: &Path) -> bool {

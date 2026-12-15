@@ -635,6 +635,11 @@ impl PlayerApp {
         // BR1_OPEN_SETTINGS=<tab> starts with Settings open on that tab
         // (appearance, glass, layout, library, downloads, about); used to
         // check the settings screens.
+        // `--downloads` / `--download <link>`: the downloader is in Settings.
+        if open_downloads && app.view == View::Dashboard {
+            app.settings_open = true;
+            app.settings_tab = SettingsTab::Downloads;
+        }
         if let Some(tab) = std::env::var_os("BR1_OPEN_SETTINGS") {
             let tab = tab.to_string_lossy().to_ascii_lowercase();
             // "layout-edit" starts in layout mode instead, to check the grid.
@@ -1616,6 +1621,9 @@ impl PlayerApp {
         }
         if self.open_downloads_after_setup {
             self.download_focus = true;
+            // The downloader lives in Settings › Downloads.
+            self.settings_open = true;
+            self.settings_tab = SettingsTab::Downloads;
         }
     }
 
@@ -3060,7 +3068,7 @@ impl PlayerApp {
         let content = Self::dashboard_content(frame);
 
         for kind in PANEL_KINDS {
-            if self.config.ui.panels[kind.index()].visible {
+            if self.config.ui.panels[kind.index()].visible && self.panel_offered(kind) {
                 self.draw_panel(ui, content, kind);
             }
         }
@@ -3101,11 +3109,11 @@ impl PlayerApp {
         crate::glass::set_clip(None);
     }
 
-    /// Whether a component can be put on the main screen. The phone keeps
-    /// the equalizer and the downloader in Settings instead (see
-    /// `settings_component`), so its main screen stays a calm player.
+    /// Whether a component can be put on the main screen. The equalizer and
+    /// the downloader live in Settings (see `settings_component`), so the
+    /// main screen stays a calm player.
     fn panel_offered(&self, kind: PanelKind) -> bool {
-        if self.mobile && matches!(kind, PanelKind::Equalizer | PanelKind::Downloader) {
+        if matches!(kind, PanelKind::Equalizer | PanelKind::Downloader) {
             return false;
         }
         panel_available(kind)
@@ -7287,8 +7295,8 @@ impl PlayerApp {
                     close = true;
                 }
 
-                // The phone has an Equalizer tab (the equalizer is not on its main
-                // screen) and no Layout tab (its layout is fixed).
+                // The equalizer has its own tab (it is not on the main screen);
+                // the phone has no Layout tab (its layout is fixed).
                 let tabs: &[(SettingsTab, &str)] = if self.mobile {
                     &[
                         (SettingsTab::Appearance, "APPEARANCE"),
@@ -7302,6 +7310,7 @@ impl PlayerApp {
                     &[
                         (SettingsTab::Appearance, "APPEARANCE"),
                         (SettingsTab::Glass, "GLASS"),
+                        (SettingsTab::Equalizer, "EQUALIZER"),
                         (SettingsTab::Layout, "LAYOUT"),
                         (SettingsTab::Library, "LIBRARY"),
                         (SettingsTab::Downloads, "DOWNLOADS"),
@@ -7350,9 +7359,7 @@ impl PlayerApp {
                                 self.library_settings(ui, &theme, &mut action);
                             }
                             SettingsTab::Downloads => {
-                                if self.mobile {
-                                    self.settings_component(ui, &theme, PanelKind::Downloader);
-                                }
+                                self.settings_component(ui, &theme, PanelKind::Downloader);
                                 self.download_settings(ui, &theme);
                             }
                             SettingsTab::About => {
@@ -8270,6 +8277,9 @@ impl PlayerApp {
         ui.add_space(4.0);
 
         for kind in PANEL_KINDS {
+            if !self.panel_offered(kind) {
+                continue;
+            }
             let panel = &mut self.config.ui.panels[kind.index()];
             let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
             ui.painter().text(
