@@ -29,10 +29,6 @@ pub enum Glyph {
     Power,
     Check,
     AppWindow,
-    Folder,
-    Image,
-    Video,
-    Back,
 }
 
 /* ---------- covers ---------- */
@@ -129,10 +125,6 @@ fn glyph_icon(glyph: Glyph) -> (&'static str, bool) {
         Glyph::Power => (icon::POWER, false),
         Glyph::Check => (icon::CHECK, false),
         Glyph::AppWindow => (icon::APP_WINDOW, false),
-        Glyph::Folder => (icon::FOLDER_SIMPLE, true),
-        Glyph::Image => (icon::IMAGE, false),
-        Glyph::Video => (icon::FILM_STRIP, false),
-        Glyph::Back => (icon::CARET_LEFT, false),
     }
 }
 

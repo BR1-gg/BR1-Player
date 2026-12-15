@@ -9,16 +9,8 @@ use std::time::{Duration, Instant};
 
 use egui::{ColorImage, TextureHandle, TextureOptions};
 
-// Android decodes and converts frames on the phone's CPU: a smaller
-// frame keeps that light, and it is still sharp enough behind the glass.
-#[cfg(not(target_os = "android"))]
 const WIDTH: usize = 1280;
-#[cfg(not(target_os = "android"))]
 const HEIGHT: usize = 720;
-#[cfg(target_os = "android")]
-const WIDTH: usize = 640;
-#[cfg(target_os = "android")]
-const HEIGHT: usize = 360;
 const FRAME_BYTES: usize = WIDTH * HEIGHT * 4;
 
 #[cfg(windows)]
@@ -41,8 +33,6 @@ pub struct VideoBackground {
     died: Arc<AtomicBool>,
     /// Last ffmpeg stderr text, used to explain a failed decode.
     stderr_log: Arc<Mutex<String>>,
-    /// What the decoder is doing, in a few words (Android), for Settings.
-    status: Arc<Mutex<String>>,
     /// Blur strength currently baked into the ffmpeg filter chain.
     blur: f32,
     /// Debounced target used while the user drags the blur slider.
@@ -68,7 +58,6 @@ impl VideoBackground {
             error: None,
             died: Arc::new(AtomicBool::new(false)),
             stderr_log: Arc::new(Mutex::new(String::new())),
-            status: Arc::new(Mutex::new(String::new())),
             blur: 0.0,
             pending_blur: 0.0,
             blur_changed_at: Instant::now(),
@@ -190,26 +179,12 @@ impl VideoBackground {
         self.receiver.is_some()
     }
 
-    /// What the video decoder reports (Android), e.g. "Playing 640x1138 ·
-    /// 120 frames"; empty when there is nothing to say.
-    pub fn status(&self) -> String {
-        self.status.lock().map(|text| text.clone()).unwrap_or_default()
-    }
-
     fn start(&mut self, path: &Path, blur: f32, ctx: &egui::Context) {
         if !path.is_file() {
             self.error = Some(format!("Background video not found: {}", path.display()));
             return;
         }
 
-        // Android has no FFmpeg: the phone's own decoder (MediaCodec).
-        #[cfg(target_os = "android")]
-        {
-            self.start_android(path, blur, ctx);
-            return;
-        }
-
-        #[allow(unreachable_code)]
         let Some(ffmpeg) = find_ffmpeg() else {
             self.error = Some("Background video needs ffmpeg (in the bin folder, or installed on the system).".to_string());
             return;
@@ -319,49 +294,6 @@ impl VideoBackground {
 
             let _ = child.kill();
             let _ = child.wait();
-        });
-    }
-
-    /// Android: decode with MediaCodec on a thread of its own (see
-    /// `android_video`), feeding the same frame channel as FFmpeg does.
-    #[cfg(target_os = "android")]
-    fn start_android(&mut self, path: &Path, blur: f32, ctx: &egui::Context) {
-        self.pid = None;
-        self.stop = Arc::new(AtomicBool::new(false));
-        self.has_frame = false;
-        self.died = Arc::new(AtomicBool::new(false));
-        self.stderr_log = Arc::new(Mutex::new(String::new()));
-        self.blur = blur;
-        self.pending_blur = blur;
-        self.blur_changed_at = Instant::now();
-
-        self.status = Arc::new(Mutex::new("Starting the phone's video decoder…".to_string()));
-        let stop = self.stop.clone();
-        let died = self.died.clone();
-        let log = self.stderr_log.clone();
-        let status = self.status.clone();
-        let (sender, receiver) = sync_channel::<(usize, usize, Vec<u8>)>(2);
-        self.receiver = Some(receiver);
-        let blank = vec![0u8; FRAME_BYTES];
-        let image = ColorImage::from_rgba_unmultiplied([WIDTH, HEIGHT], &blank);
-        self.texture = Some(ctx.load_texture("background-video", image, TextureOptions::LINEAR));
-
-        let path = path.to_path_buf();
-        thread::spawn(move || {
-            let result = crate::android_video::decode_loop(&path, WIDTH.max(HEIGHT), blur, sender, &stop, &status);
-            if let Err(error) = &result {
-                if let Ok(mut text) = status.lock() {
-                    *text = format!("Video error: {error}");
-                }
-            }
-            if let Err(error) = result {
-                if let Ok(mut sink) = log.lock() {
-                    *sink = error;
-                }
-                if !stop.load(Ordering::Acquire) {
-                    died.store(true, Ordering::Release);
-                }
-            }
         });
     }
 

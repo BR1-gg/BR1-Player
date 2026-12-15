@@ -77,30 +77,16 @@ const SPOTDL_FALLBACK_URL: &str =
 const FFMPEG_URL: &str = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip";
 
 /// yt-dlp's self-contained Linux build (no Python needed).
-#[cfg(all(not(windows), not(target_os = "macos")))]
+#[cfg(not(windows))]
 const YT_DLP_URL: &str =
     "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux";
-#[cfg(all(not(windows), not(target_os = "macos")))]
+#[cfg(not(windows))]
 const SPOTDL_FALLBACK_URL: &str =
     "https://github.com/spotDL/spotify-downloader/releases/download/v4.6.0/spotdl-4.6.0-linux";
 /// Static 64-bit Linux FFmpeg (bin/ffmpeg and bin/ffprobe in a .tar.xz).
-#[cfg(all(not(windows), not(target_os = "macos")))]
+#[cfg(not(windows))]
 const FFMPEG_URL: &str =
     "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz";
-
-/// yt-dlp's self-contained macOS build (Apple Silicon and Intel).
-#[cfg(target_os = "macos")]
-const YT_DLP_URL: &str =
-    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos";
-#[cfg(target_os = "macos")]
-const SPOTDL_FALLBACK_URL: &str =
-    "https://github.com/spotDL/spotify-downloader/releases/download/v4.6.0/spotdl-4.6.0-darwin";
-/// Static macOS FFmpeg and FFprobe, one zip each, per processor.
-#[cfg(target_os = "macos")]
-fn ffmpeg_mac_url(tool: &str) -> String {
-    let arch = if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" };
-    format!("https://ffmpeg.martin-riedl.de/redirect/latest/macos/{arch}/release/{tool}.zip")
-}
 
 /// Progress report from the installer thread.
 pub enum Event {
@@ -117,11 +103,6 @@ pub enum Event {
 
 /// Tool indices that are missing from the folder the player loads them from.
 pub fn missing_tools() -> Vec<usize> {
-    // Android apps cannot run these programs, so none are downloaded there
-    // (the phone has no downloader yet); only the HRTF sets are.
-    if cfg!(target_os = "android") {
-        return Vec::new();
-    }
     match crate::download::tools_dir() {
         Some(dir) => TOOLS
             .iter()
@@ -388,13 +369,9 @@ The files are used locally by BR1 Player for binaural headphone rendering.
 }
 
 /// HTTP client used for every download. Native TLS keeps the desktop build
-/// free of a bundled certificate stack and uses the system store; Android
-/// has no system TLS library for native code, so it uses rustls there.
+/// free of a bundled certificate stack and uses the system store.
 fn agent() -> ureq::Agent {
-    #[cfg(not(target_os = "android"))]
     let provider = ureq::tls::TlsProvider::NativeTls;
-    #[cfg(target_os = "android")]
-    let provider = ureq::tls::TlsProvider::Rustls;
     let tls = ureq::tls::TlsConfig::builder()
         .provider(provider)
         .build();
@@ -484,7 +461,6 @@ fn download_file(
 }
 
 /// FFmpeg ships as a zip; only `ffmpeg.exe` and `ffprobe.exe` are kept.
-#[cfg(not(target_os = "macos"))]
 fn install_ffmpeg(
     agent: &ureq::Agent,
     dir: &Path,
@@ -564,71 +540,6 @@ fn install_ffmpeg(
     Ok(())
 }
 
-/// macOS FFmpeg: `ffmpeg.zip` and `ffprobe.zip`, each holding one program.
-#[cfg(target_os = "macos")]
-fn install_ffmpeg(
-    agent: &ureq::Agent,
-    dir: &Path,
-    sender: &Sender<Event>,
-    tool: usize,
-    base: f32,
-    span: f32,
-) -> Result<(), String> {
-    for (step, (name, label)) in [("ffmpeg", "FFmpeg"), ("ffprobe", "FFprobe")].into_iter().enumerate() {
-        let archive = format!(".{name}-setup.zip");
-        download_file(
-            agent,
-            &ffmpeg_mac_url(name),
-            dir,
-            &archive,
-            label,
-            sender,
-            tool,
-            base + span * 0.5 * step as f32,
-            span * 0.5,
-        )?;
-        let unpacked = unpack_single(&dir.join(&archive), name, dir);
-        let _ = fs::remove_file(dir.join(&archive));
-        unpacked?;
-    }
-    let _ = sender.send(Event::Progress {
-        tool,
-        status: "FFmpeg installed".to_string(),
-        fraction: Some(base + span),
-    });
-    Ok(())
-}
-
-/// Takes the program `name` out of a zip into `dir` and marks it runnable.
-#[cfg(target_os = "macos")]
-fn unpack_single(archive: &Path, name: &str, dir: &Path) -> Result<(), String> {
-    let file = File::open(archive).map_err(|err| format!("Cannot read the {name} zip: {err}"))?;
-    let mut zip = zip::ZipArchive::new(file)
-        .map_err(|err| format!("The {name} download is not a valid zip: {err}"))?;
-    for index in 0..zip.len() {
-        let Ok(mut entry) = zip.by_index(index) else {
-            continue;
-        };
-        let entry_name = match entry.name() {
-            Ok(entry_name) => entry_name.replace('\\', "/"),
-            Err(_) => continue,
-        };
-        if entry_name.rsplit('/').next() != Some(name) {
-            continue;
-        }
-        let path = dir.join(format!(".{name}.unpack"));
-        let mut out = File::create(&path).map_err(|err| format!("Cannot unpack {name}: {err}"))?;
-        std::io::copy(&mut entry, &mut out).map_err(|err| format!("Cannot unpack {name}: {err}"))?;
-        out.flush().ok();
-        drop(out);
-        let target = dir.join(name);
-        replace_file(&path, &target)?;
-        crate::platform::make_executable(&target);
-        return Ok(());
-    }
-    Err(format!("The {name} zip did not contain {name}."))
-}
-
 #[cfg(windows)]
 fn unpack_ffmpeg(archive: &Path, dir: &Path) -> Result<(), String> {
     let file = File::open(archive).map_err(|err| format!("Cannot read the FFmpeg zip: {err}"))?;
@@ -675,7 +586,7 @@ fn unpack_ffmpeg(archive: &Path, dir: &Path) -> Result<(), String> {
 /// Linux FFmpeg comes as a static build in a .tar.xz: decompress it to a
 /// temporary .tar next to it, then keep only `bin/ffmpeg` and `bin/ffprobe`
 /// and mark them executable.
-#[cfg(all(not(windows), not(target_os = "macos")))]
+#[cfg(not(windows))]
 fn unpack_ffmpeg(archive: &Path, dir: &Path) -> Result<(), String> {
     let tar_path = dir.join(".ffmpeg-setup.tar");
     {
@@ -767,11 +678,6 @@ fn spotdl_asset(body: &str) -> Option<String> {
                     break;
                 }
             }
-        } else if cfg!(target_os = "macos") {
-            if lower.contains("darwin") || lower.contains("macos") {
-                found = Some(url.to_string());
-                break;
-            }
         } else if lower.contains("linux") && !lower.contains("arm") && !lower.contains("aarch64") {
             found = Some(url.to_string());
             break;
@@ -857,8 +763,6 @@ mod tests {
 
         let expected = if cfg!(windows) {
             "https://example.com/spotdl-4.6.0-win32.exe"
-        } else if cfg!(target_os = "macos") {
-            "https://example.com/spotdl-4.6.0-darwin"
         } else {
             "https://example.com/spotdl-4.6.0-linux"
         };

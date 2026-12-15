@@ -8,26 +8,8 @@
 //! | tools | `%LOCALAPPDATA%\BR1 Player\bin` | `$XDG_DATA_HOME/BR1 Player/bin` (`~/.local/share`) |
 //! | home | `%USERPROFILE%` | `$HOME` |
 //! | yt-dlp | `yt-dlp.exe` | `yt-dlp` |
-//!
-//! On Android, settings and data live in the app's private storage and the
-//! music library in shared storage (`/sdcard/Music`).
-//!
-//! On macOS, settings and tools live in `~/Library/Application Support/BR1
-//! Player`, and tools from Homebrew are found even when the app is opened
-//! from the Finder (which does not get the Terminal's PATH).
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
-
-/// The app's private storage on Android (settings, HRTF sets, covers), set
-/// once at start-up from the activity. Unset on desktop.
-static ANDROID_DATA: OnceLock<PathBuf> = OnceLock::new();
-
-/// Records the Android app's private storage folder (see `ANDROID_DATA`).
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-pub fn set_android_data(dir: PathBuf) {
-    let _ = ANDROID_DATA.set(dir);
-}
 
 /// File name of a program: `name.exe` on Windows, `name` elsewhere.
 pub fn exe(name: &str) -> String {
@@ -38,17 +20,8 @@ pub fn exe(name: &str) -> String {
     }
 }
 
-/// The user's home folder. On Android: the phone's shared storage
-/// (`/sdcard`), where the Music folder is.
+/// The user's home folder.
 pub fn home() -> Option<PathBuf> {
-    if cfg!(target_os = "android") {
-        return Some(
-            std::env::var_os("EXTERNAL_STORAGE")
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("/storage/emulated/0")),
-        );
-    }
     let key = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     std::env::var_os(key)
         .filter(|value| !value.is_empty())
@@ -57,12 +30,6 @@ pub fn home() -> Option<PathBuf> {
 
 /// Base folder for settings (the app adds `BR1 Player` itself).
 pub fn config_base() -> Option<PathBuf> {
-    if let Some(dir) = ANDROID_DATA.get() {
-        return Some(dir.clone());
-    }
-    if cfg!(target_os = "macos") {
-        return home().map(|home| home.join("Library").join("Application Support"));
-    }
     if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)
     } else {
@@ -76,12 +43,6 @@ pub fn config_base() -> Option<PathBuf> {
 /// Base folder for downloaded data such as the tools (the app adds
 /// `BR1 Player` itself).
 pub fn data_base() -> Option<PathBuf> {
-    if let Some(dir) = ANDROID_DATA.get() {
-        return Some(dir.clone());
-    }
-    if cfg!(target_os = "macos") {
-        return home().map(|home| home.join("Library").join("Application Support"));
-    }
     if cfg!(windows) {
         std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
     } else {
@@ -97,13 +58,9 @@ pub fn data_base() -> Option<PathBuf> {
 /// as-is instead of downloading another copy.
 pub fn on_path(name: &str) -> Option<PathBuf> {
     let file = exe(name);
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+    let dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|paths| std::env::split_paths(&paths).collect())
         .unwrap_or_default();
-    if cfg!(target_os = "macos") {
-        // Homebrew (Apple Silicon, then Intel) and MacPorts.
-        dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"].map(PathBuf::from));
-    }
     dirs.into_iter()
         .map(|dir| dir.join(&file))
         .find(|path| is_program(path))

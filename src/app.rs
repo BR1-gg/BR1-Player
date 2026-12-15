@@ -11,7 +11,6 @@ use egui::{
 use crate::audio::{AudioEngine, EQ_FREQS};
 use crate::config::{self, Config, GlassPreset, GlassShape, PlayerLayout, TrackSort, UiConfig, EQ_BANDS};
 use crate::deps;
-use crate::file_browser::PickPurpose;
 use crate::download;
 use crate::glass::GlassSlot;
 use crate::library::{self, Track};
@@ -65,56 +64,19 @@ const PANEL_KINDS: [PanelKind; 7] = [
     PanelKind::SpatialAudio,
 ];
 
-/// Order (top to bottom) and natural height (points) of the components in the
-/// phone layout: the current playlist on top taking what is left (0.0 here),
-/// a slim player under it, the playlists as a small strip at the bottom.
-const MOBILE_ORDER: [(PanelKind, f32); 7] = [
-    (PanelKind::CurrentPlaylist, 0.0),
-    (PanelKind::Visualizer, 112.0),
-    (PanelKind::Player, 206.0),
-    (PanelKind::Equalizer, 178.0),
-    (PanelKind::SpatialAudio, 214.0),
-    (PanelKind::Downloader, 250.0),
-    (PanelKind::Playlists, 132.0),
-];
-/// Least height the current playlist keeps; the others shrink to leave it.
-const MOBILE_LIST_MIN: f32 = 150.0;
-
-/// Heights for the phone layout's components (see `mobile_dashboard`), in
-/// the order given, filling `available` points with `gap` between them. The
-/// current playlist (natural height 0) takes what is left.
-fn mobile_heights(shown: &[(PanelKind, f32)], available: f32, gap: f32) -> Vec<f32> {
-    let gaps = gap * shown.len().saturating_sub(1) as f32;
-    let space = (available - gaps).max(0.0);
-    let fixed: f32 = shown.iter().map(|(_, height)| *height).sum();
-    let has_list = shown.iter().any(|(kind, _)| *kind == PanelKind::CurrentPlaylist);
-    let reserve = if has_list { MOBILE_LIST_MIN.min(space) } else { 0.0 };
-    // Everything else shrinks together when it does not fit; without the
-    // current playlist, spare room is shared out the same way.
-    let scale = if fixed <= 0.0 {
-        1.0
-    } else if !has_list || fixed > space - reserve {
-        ((space - reserve) / fixed).max(0.0)
-    } else {
-        1.0
-    };
-    let list = (space - fixed * scale).max(0.0);
-    shown
-        .iter()
-        .map(|(kind, height)| {
-            if *kind == PanelKind::CurrentPlaylist {
-                list
-            } else {
-                height * scale
-            }
-        })
-        .collect()
-}
-
-/// Whether a component works on this platform. The downloader runs yt-dlp,
-/// spotDL and FFmpeg as separate programs, which an Android app cannot do.
-fn panel_available(kind: PanelKind) -> bool {
-    !(cfg!(target_os = "android") && kind == PanelKind::Downloader)
+/// What the paths a file dialog returns are for (see `request_pick`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PickPurpose {
+    /// Songs to add to the library.
+    AddFiles,
+    /// A folder of songs to add to the library.
+    AddFolder,
+    /// The music folder (Settings → Library).
+    LibraryFolder,
+    /// The music folder on the first-start setup screen.
+    SetupFolder,
+    BackgroundPhoto,
+    BackgroundVideo,
 }
 
 impl PanelKind {
@@ -236,7 +198,7 @@ pub const FRAME_GAP: f32 = 10.0;
 enum SettingsTab {
     Appearance,
     Glass,
-    /// Phone only: the equalizer lives here instead of on the main screen.
+    /// The equalizer lives here instead of on the main screen.
     Equalizer,
     Layout,
     Library,
@@ -375,23 +337,8 @@ pub struct PlayerApp {
     /// the minimize / maximize / close controls, the drag area and the
     /// resize edges. Set by `main.rs`.
     pub custom_frame: bool,
-    /// Phone layout (Android): the components stack in a fixed order, full
-    /// width, and scroll inside the fixed dashboard frame. They can be shown
-    /// or hidden but not moved. Set by `main.rs`.
-    pub mobile: bool,
-    /// The in-app file browser, while it is open (phone layout).
-    file_browser: Option<crate::file_browser::FileBrowser>,
     /// The background Adjust screen is open.
     background_editor_open: bool,
-    /// A pick for the phone's own file picker, for `main.rs` to start
-    /// (Android: background photo and video).
-    system_pick: Option<PickPurpose>,
-    /// What the open system picker is for, until its result arrives.
-    system_pick_waiting: Option<PickPurpose>,
-    /// Space the system bars take at the top and bottom of the phone screen
-    /// (points); the phone layout stays clear of it. Set by `main.rs`.
-    pub safe_top: f32,
-    pub safe_bottom: f32,
     /// Whether the window is maximized (square corners, no resize edges).
     pub window_maximized: bool,
     /// What the UI asked the window to do this frame; `main.rs` takes it.
@@ -570,13 +517,7 @@ impl PlayerApp {
             search_active: false,
             search_focus_request: false,
             custom_frame: false,
-            mobile: false,
-            file_browser: None,
             background_editor_open: false,
-            system_pick: None,
-            system_pick_waiting: None,
-            safe_top: 0.0,
-            safe_bottom: 0.0,
             window_maximized: false,
             window_request: None,
             search_rect: None,
@@ -1020,25 +961,10 @@ impl PlayerApp {
         self.request_pick(PickPurpose::AddFolder);
     }
 
-    /// Opens a picker for `purpose`: the system dialog on the desktop, the
-    /// in-app file browser in the phone layout (Android has no dialog a
-    /// native app can use). The result goes to `apply_pick` either way.
+    /// Opens the system file dialog for `purpose`; what it returns goes to
+    /// `apply_pick`.
     fn request_pick(&mut self, purpose: PickPurpose) {
-        // Android: photos and videos come from the phone's own picker
-        // (Files, Photos, Drive...), which `main.rs` opens.
-        if cfg!(target_os = "android")
-            && matches!(purpose, PickPurpose::BackgroundPhoto | PickPurpose::BackgroundVideo)
-        {
-            self.system_pick = Some(purpose);
-            self.system_pick_waiting = Some(purpose);
-            return;
-        }
-        if self.mobile {
-            let root = crate::platform::home().unwrap_or_else(|| PathBuf::from("/"));
-            self.file_browser = Some(crate::file_browser::FileBrowser::new(purpose, root));
-            return;
-        }
-        let dialog = crate::file_dialog::FileDialog::new();
+        let dialog = rfd::FileDialog::new();
         let picked = match purpose {
             PickPurpose::AddFiles => dialog
                 .add_filter(
@@ -1071,48 +997,6 @@ impl PlayerApp {
         };
         if let Some(paths) = picked {
             self.apply_pick(purpose, paths);
-        }
-    }
-
-    /// `BR1_OPEN_PICKER=music|folder|photo` opens a picker at start-up, to
-    /// check the phone's file browser on the desktop.
-    pub fn open_picker_from_env(&mut self) {
-        let purpose = match std::env::var("BR1_OPEN_PICKER").as_deref() {
-            Ok("music") => PickPurpose::AddFiles,
-            Ok("folder") => PickPurpose::LibraryFolder,
-            Ok("photo") => PickPurpose::BackgroundPhoto,
-            Ok("adjust") => {
-                self.background_editor_open = true;
-                return;
-            }
-            _ => return,
-        };
-        self.request_pick(purpose);
-    }
-
-    /// The system picker `main.rs` should open, once.
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-    pub fn take_system_pick_request(&mut self) -> Option<PickPurpose> {
-        self.system_pick.take()
-    }
-
-    /// True while a system picker is open or its file is being copied in.
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-    pub fn system_pick_pending(&self) -> bool {
-        self.system_pick_waiting.is_some()
-    }
-
-    /// How the system picker ended: the picked file, nothing (cancelled), or
-    /// why it failed.
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-    pub fn system_pick_done(&mut self, outcome: Result<Option<PathBuf>, String>) {
-        let Some(purpose) = self.system_pick_waiting.take() else {
-            return;
-        };
-        match outcome {
-            Ok(Some(path)) => self.apply_pick(purpose, vec![path]),
-            Ok(None) => {}
-            Err(error) => self.notice(error, true),
         }
     }
 
@@ -2265,14 +2149,10 @@ impl PlayerApp {
             .cloned();
         let screen = ctx.content_rect();
         let frame = self.layout_rects(screen).1;
-        let card = if self.mobile {
-            frame
-        } else {
-            Rect::from_center_size(
-                screen.center(),
-                vec2((screen.width() * 0.7).min(640.0), (screen.height() * 0.85).min(660.0)),
-            )
-        };
+        let card = Rect::from_center_size(
+            screen.center(),
+            vec2((screen.width() * 0.7).min(640.0), (screen.height() * 0.85).min(660.0)),
+        );
         let theme = self.theme;
         let mut focus = self.config.ui.background_focus;
         let mut zoom = self.config.ui.background_zoom;
@@ -2579,10 +2459,6 @@ impl PlayerApp {
     }
 
     fn tick(&mut self, ctx: &egui::Context) {
-        // A picked file is copied in the background: look again soon.
-        if self.system_pick_waiting.is_some() {
-            ctx.request_repaint_after(Duration::from_millis(250));
-        }
         if self.audio.is_some() && self.is_playing() {
             let finished = self.audio.as_ref().map(|a| a.finished()).unwrap_or(false);
             if finished {
@@ -2706,8 +2582,7 @@ impl PlayerApp {
         // mini player is redundant.
         let mini_w = (rect.width() * 0.36).clamp(250.0, 520.0);
         let mini_height = (side + 4.0).clamp(40.0, 56.0);
-        let mini_rect = if self.mobile
-            || self.config.ui.panels[PanelKind::Player.index()].visible
+        let mini_rect = if self.config.ui.panels[PanelKind::Player.index()].visible
         {
             None
         } else {
@@ -2746,9 +2621,7 @@ impl PlayerApp {
         if plus_response.clicked() {
             self.add_menu_open = !self.add_menu_open;
             if self.add_menu_open {
-                // On the phone the order is fixed: the menu only shows or
-                // hides components, there is no layout mode.
-                self.layout_edit = !self.mobile;
+                self.layout_edit = true;
                 self.add_menu_pos = plus_rect.left_bottom() + vec2(0.0, 8.0);
                 self.settings_open = false;
                 // The click that opened the menu must not close it again on the
@@ -3060,11 +2933,6 @@ impl PlayerApp {
     /* ---------- dashboard ---------- */
 
     fn dashboard(&mut self, ui: &mut Ui, frame: Rect) {
-        if self.mobile {
-            self.mobile_dashboard(ui, frame);
-            self.status_toast(ui, frame);
-            return;
-        }
         let content = Self::dashboard_content(frame);
 
         for kind in PANEL_KINDS {
@@ -3080,48 +2948,16 @@ impl PlayerApp {
         self.status_toast(ui, frame);
     }
 
-    /// Phone dashboard (see `mobile`): the shown components stacked full width
-    /// in a fixed order, sized to fill the frame exactly, so nothing scrolls
-    /// off screen: the current playlist on top with whatever height is left,
-    /// a slim player under it, the playlists as a small strip at the bottom.
-    /// When the shown components would not fit, all but the current playlist
-    /// shrink together so it keeps at least `MOBILE_LIST_MIN`.
-    fn mobile_dashboard(&mut self, ui: &mut Ui, frame: Rect) {
-        let content = Self::dashboard_content(frame);
-        let gap = self.config.ui.component_gap.clamp(4.0, 24.0);
-        let shown: Vec<(PanelKind, f32)> = MOBILE_ORDER
-            .into_iter()
-            .filter(|(kind, _)| self.panel_shown(*kind) && self.panel_offered(*kind))
-            .collect();
-        if shown.is_empty() {
-            return;
-        }
-        let heights = mobile_heights(&shown, content.height(), gap);
-
-        // Lists inside the components still scroll; the page itself does not.
-        crate::glass::set_clip(Some(frame));
-        let mut top = content.top();
-        for ((kind, _), height) in shown.iter().zip(heights) {
-            let rect = Rect::from_min_size(pos2(content.left(), top), vec2(content.width(), height));
-            self.draw_panel_at(ui, rect, *kind);
-            top += height + gap;
-        }
-        crate::glass::set_clip(None);
-    }
-
     /// Whether a component can be put on the main screen. The equalizer and
     /// the downloader live in Settings (see `settings_component`), so the
     /// main screen stays a calm player.
     fn panel_offered(&self, kind: PanelKind) -> bool {
-        if matches!(kind, PanelKind::Equalizer | PanelKind::Downloader) {
-            return false;
-        }
-        panel_available(kind)
+        !matches!(kind, PanelKind::Equalizer | PanelKind::Downloader)
     }
 
-    /// A main-screen component inside a Settings tab: the phone's Equalizer
-    /// tab and the top of its Downloads tab. Same component as on the
-    /// desktop dashboard, on a card of its own.
+    /// A main-screen component inside a Settings tab: the Equalizer tab and
+    /// the top of the Downloads tab. Same component as it was on the
+    /// dashboard, on a card of its own.
     fn settings_component(&mut self, ui: &mut Ui, theme: &Theme, kind: PanelKind) {
         let (title, help, height) = if kind == PanelKind::Equalizer {
             ("EQUALIZER", "Ten bands with presets; turn it on or off here.", 250.0)
@@ -3129,28 +2965,13 @@ impl PlayerApp {
             ("DOWNLOADER", "Paste a YouTube or Spotify link to add it to your library.", 470.0)
         };
         Self::settings_heading(ui, theme, title, help);
-        if !panel_available(kind) {
-            ui.label(
-                egui::RichText::new(
-                    "Downloading is not available on Android yet: it needs yt-dlp, spotDL and FFmpeg, which Android apps cannot run.",
-                )
-                .size(11.5)
-                .color(theme.muted()),
-            );
-            return;
-        }
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
         self.draw_panel_at(ui, rect, kind);
     }
 
-    /// Whether a component is shown: the phone layout keeps its own list
-    /// (`mobile_panels`), the desktop uses each panel's `visible` flag.
+    /// Whether a component is shown on the dashboard.
     fn panel_shown(&self, kind: PanelKind) -> bool {
-        if self.mobile {
-            self.config.ui.mobile_panels[kind.index()]
-        } else {
-            self.config.ui.panels[kind.index()].visible
-        }
+        self.config.ui.panels[kind.index()].visible
     }
 
     /// Where a component sits: its grid cells laid out with the current
@@ -3196,8 +3017,8 @@ impl PlayerApp {
                 .layout(Layout::top_down(Align::Min))
                 .id_salt(("panel", kind.key())),
         );
-        // Inside the phone dashboard the parent is a scroll view: stay
-        // within what it shows.
+        // Inside a Settings tab the parent is a scroll view: stay within
+        // what it shows.
         child.set_clip_rect(inner.intersect(ui.clip_rect()));
         child.spacing_mut().item_spacing = vec2(6.0, 6.0);
 
@@ -3364,9 +3185,7 @@ impl PlayerApp {
         let avail = ui.available_size();
         let scroll_rect = ui.available_rect_before_wrap();
         let fade_start = painted_shape_count(ui);
-        // The phone always uses the vertical list: its box is about as wide
-        // as it is tall, and the strip is meant for wide, short boxes.
-        let strip = avail.x > avail.y && !self.mobile;
+        let strip = avail.x > avail.y;
         if strip {
             egui::ScrollArea::horizontal()
                 .auto_shrink([false, false])
@@ -3518,23 +3337,11 @@ impl PlayerApp {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|elapsed| elapsed.as_secs())
                 .unwrap_or(0);
-            let mut list_area = egui::ScrollArea::vertical()
+            egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-                .id_salt("current-playlist-list");
-            // On the phone the list sits inside the scrolling dashboard, and
-            // scroll_to_rect would scroll the whole page too. Rows have a
-            // fixed pitch (48 + 2), so set this list's own offset instead.
-            if self.mobile && scroll_to_current {
-                if let Some(position) =
-                    current.and_then(|now| visible.iter().position(|index| *index == now))
-                {
-                    let target = (position as f32 * 50.0 + 24.0 - avail.y * 0.5).max(0.0);
-                    list_area = list_area.vertical_scroll_offset(target);
-                }
-                scroll_to_current = false;
-            }
-            list_area.show(ui, |ui| {
+                .id_salt("current-playlist-list")
+                .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 for index in visible.iter().copied() {
                     let track = &self.tracks[index];
@@ -6709,11 +6516,9 @@ impl PlayerApp {
                                 .strong(),
                         );
                         ui.label(
-                            egui::RichText::new(if self.mobile {
-                                "Tap to show or hide."
-                            } else {
-                                "Click to drop in or hide. Drag panels to move, corner dot to resize."
-                            })
+                            egui::RichText::new(
+                                "Click to drop in or hide. Drag panels to move, corner dot to resize.",
+                            )
                             .size(9.0)
                             .color(theme.faint()),
                         );
@@ -6729,19 +6534,15 @@ impl PlayerApp {
                             }
                         }
 
-                        // The phone layout has a fixed order: nothing to
-                        // reset and no layout mode to leave.
-                        if !self.mobile {
-                            ui.add_space(4.0);
-                            if ui::menu_item(ui, "Reset layout", Glyph::Sliders, &theme).clicked() {
-                                action = Some(AddMenuAction::Reset);
-                            }
-                            ui.label(
-                                egui::RichText::new("DONE in the top bar leaves layout mode.")
-                                    .size(9.0)
-                                    .color(theme.faint()),
-                            );
+                        ui.add_space(4.0);
+                        if ui::menu_item(ui, "Reset layout", Glyph::Sliders, &theme).clicked() {
+                            action = Some(AddMenuAction::Reset);
                         }
+                        ui.label(
+                            egui::RichText::new("DONE in the top bar leaves layout mode.")
+                                .size(9.0)
+                                .color(theme.faint()),
+                        );
                     });
                 crate::glass::paint_menu_rim(
                     menu_ui.painter(),
@@ -6765,12 +6566,6 @@ impl PlayerApp {
             });
 
         match action {
-            Some(AddMenuAction::Toggle(kind)) if self.mobile => {
-                // The phone keeps its own list; its layout fits by itself.
-                let shown = &mut self.config.ui.mobile_panels[kind.index()];
-                *shown = !*shown;
-                self.save_config();
-            }
             Some(AddMenuAction::Toggle(kind)) => {
                 let was_visible = self.config.ui.panels[kind.index()].visible;
                 if was_visible {
@@ -6778,7 +6573,7 @@ impl PlayerApp {
                 } else {
                     self.place_panel(kind);
                 }
-                self.layout_edit = !self.mobile;
+                self.layout_edit = true;
                 self.save_config();
             }
             Some(AddMenuAction::Reset) => {
@@ -7190,16 +6985,10 @@ impl PlayerApp {
     fn settings_modal(&mut self, ctx: &egui::Context) {
         let theme = self.theme;
         let screen = ctx.content_rect();
-        // On the phone, settings fill the dashboard frame (the UI never
-        // leaves the black frame); on desktop they are a centred card.
-        let (modal, radius) = if self.mobile {
-            let (_, frame) = self.layout_rects(screen);
-            (frame, self.theme.radius + FRAME_GAP)
-        } else {
-            let width = (screen.width() * 0.86).min(940.0);
-            let height = (screen.height() * 0.86).min(690.0);
-            (Rect::from_center_size(screen.center(), vec2(width, height)), 24.0)
-        };
+        let width = (screen.width() * 0.86).min(940.0);
+        let height = (screen.height() * 0.86).min(690.0);
+        let modal = Rect::from_center_size(screen.center(), vec2(width, height));
+        let radius = 24.0;
 
         let mut close = false;
         let mut action: Option<SettingsAction> = None;
@@ -7252,8 +7041,7 @@ impl PlayerApp {
                     egui::StrokeKind::Inside,
                 );
                 let modal_border = 0.0;
-                let pad = if self.mobile { vec2(16.0, 16.0) } else { vec2(28.0, 22.0) };
-                let inner = modal.shrink2(pad + vec2(modal_border, modal_border));
+                let inner = modal.shrink2(vec2(28.0 + modal_border, 22.0 + modal_border));
                 let mut child = modal_ui.new_child(
                     UiBuilder::new()
                         .max_rect(inner)
@@ -7295,19 +7083,8 @@ impl PlayerApp {
                     close = true;
                 }
 
-                // The equalizer has its own tab (it is not on the main screen);
-                // the phone has no Layout tab (its layout is fixed).
-                let tabs: &[(SettingsTab, &str)] = if self.mobile {
-                    &[
-                        (SettingsTab::Appearance, "APPEARANCE"),
-                        (SettingsTab::Glass, "GLASS"),
-                        (SettingsTab::Equalizer, "EQUALIZER"),
-                        (SettingsTab::Library, "LIBRARY"),
-                        (SettingsTab::Downloads, "DOWNLOADS"),
-                        (SettingsTab::About, "ABOUT"),
-                    ]
-                } else {
-                    &[
+                // The equalizer has its own tab (it is not on the main screen).
+                let tabs: &[(SettingsTab, &str)] = &[
                         (SettingsTab::Appearance, "APPEARANCE"),
                         (SettingsTab::Glass, "GLASS"),
                         (SettingsTab::Equalizer, "EQUALIZER"),
@@ -7315,8 +7092,7 @@ impl PlayerApp {
                         (SettingsTab::Library, "LIBRARY"),
                         (SettingsTab::Downloads, "DOWNLOADS"),
                         (SettingsTab::About, "ABOUT"),
-                    ]
-                };
+                ];
                 child.horizontal_wrapped(|ui| {
                     for &(tab, label) in tabs {
                         if ui::chip_button(
@@ -7875,18 +7651,6 @@ impl PlayerApp {
                         .clicked()
                 {
                     self.background_editor_open = true;
-                }
-                // While a picked file is copied in, and what the phone's
-                // video decoder says (it shows why a video does not play).
-                let note = if self.system_pick_waiting.is_some() {
-                    "Importing the file…".to_string()
-                } else if has_video {
-                    self.video.status()
-                } else {
-                    String::new()
-                };
-                if !note.is_empty() {
-                    ui.label(egui::RichText::new(note).size(10.5).color(theme.faint()));
                 }
             });
         });
@@ -8769,25 +8533,10 @@ impl PlayerApp {
         self.manager.kill_all_now();
     }
 
-    /// Scans the music folder again, when nothing is being scanned. On
-    /// Android this runs when the app comes back to the front, which is
-    /// also when it gets back from the "allow access to music" prompt.
-    pub fn rescan_library(&mut self) {
-        if !self.scanning {
-            self.refresh_library(None);
-        }
-    }
-
     /// True while the background behind the glass changes by itself (a
     /// playing video), so the glass must redo its blur every frame.
     pub fn background_animating(&self) -> bool {
         self.video.is_running()
-    }
-
-    /// Saves the settings without stopping anything: Android may close a
-    /// backgrounded app without warning, so it saves when sent there.
-    pub fn save_now(&self) {
-        self.save_config();
     }
 
     /// What the tray icon and its mini player show: the current song and
@@ -8897,9 +8646,6 @@ impl PlayerApp {
     /// the corner radius, so the corner buttons can sit on the corner's
     /// centre (concentric with the window edge).
     fn top_bar_height(&self, rect: Rect) -> f32 {
-        if self.mobile {
-            return 64.0;
-        }
         let corner = self.window_corner_radius();
         if self.custom_frame && corner > 0.0 {
             (corner * 2.0).clamp(56.0, 110.0)
@@ -8909,16 +8655,6 @@ impl PlayerApp {
     }
 
     fn layout_rects(&self, rect: Rect) -> (Rect, Rect) {
-        // On the phone the backdrop runs under the status and navigation
-        // bars, but the top bar and the frame stay clear of them.
-        let rect = if self.mobile {
-            Rect::from_min_max(
-                pos2(rect.left(), rect.top() + self.safe_top),
-                pos2(rect.right(), rect.bottom() - self.safe_bottom),
-            )
-        } else {
-            rect
-        };
         let bar_height = self.top_bar_height(rect);
         let top = Rect::from_min_size(rect.min, vec2(rect.width(), bar_height));
         // The dashboard sits FRAME_GAP in from the window edge, so its corners
@@ -9055,7 +8791,7 @@ impl PlayerApp {
             // The player artwork is painted by the player panel itself, on top
             // of the panel card, so the themed card colour can never wash over
             // the image.
-            if self.settings_open && !self.mobile {
+            if self.settings_open {
                 ui.painter().rect_filled(
                     rect,
                     0.0,
@@ -9175,32 +8911,6 @@ impl PlayerApp {
             });
 
         self.background_editor(ctx);
-
-        // The in-app file browser, over everything (Settings included).
-        if self.file_browser.is_some() {
-            let screen = ctx.content_rect();
-            let card = if self.mobile {
-                self.layout_rects(screen).1
-            } else {
-                Rect::from_center_size(
-                    screen.center(),
-                    vec2((screen.width() * 0.6).min(560.0), (screen.height() * 0.8).min(640.0)),
-                )
-            };
-            let theme = self.theme;
-            let outcome = self
-                .file_browser
-                .as_mut()
-                .and_then(|browser| browser.show(ctx, card, &theme));
-            if let Some(outcome) = outcome {
-                let purpose = self.file_browser.take().map(|browser| browser.purpose);
-                if let (Some(purpose), crate::file_browser::BrowserResult::Picked(paths)) =
-                    (purpose, outcome)
-                {
-                    self.apply_pick(purpose, paths);
-                }
-            }
-        }
 
         self.theme.foreground_only = false;
 
